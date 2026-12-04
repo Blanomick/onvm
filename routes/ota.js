@@ -31,9 +31,51 @@ function isNewer(candidate, current) {
   return false;
 }
 
+// 1) Pointeur « ota-latest/latest.json » : simple téléchargement, sans la limite
+//    de 60 appels/heure de l'API GitHub (partagée par tous les serveurs Render).
+async function pointerRelease() {
+  const response = await fetch(`https://github.com/${REPO}/releases/download/ota-latest/latest.json`, {
+    headers: { 'User-Agent': 'onvm-ota' },
+    redirect: 'follow',
+  });
+  if (!response.ok) throw new Error(`pointeur ${response.status}`);
+  const info = await response.json();
+  const url = new URL(String(info.url || ''));
+  if (
+    !parseVersion(info.version) ||
+    !/^[a-f0-9]{64}$/i.test(String(info.checksum || '')) ||
+    url.origin !== 'https://github.com' ||
+    !url.pathname.startsWith(`/${REPO}/releases/download/ota-${info.version}/`)
+  ) {
+    throw new Error('pointeur invalide');
+  }
+  return {
+    version: info.version,
+    checksum: String(info.checksum).toLowerCase(),
+    minNativeCode: Number(info.minNativeCode) || 1,
+    url: url.href,
+  };
+}
+
 async function latestRelease() {
   if (Date.now() - cache.at < CACHE_MS) return cache.release;
+  try {
+    const found = await pointerRelease();
+    cache = { at: Date.now(), release: found };
+    return found;
+  } catch (error) {
+    console.warn('[OTA] pointeur indisponible, API GitHub :', error.message);
+  }
+  try {
+    return await apiRelease();
+  } catch (error) {
+    // En cas de limite GitHub : on garde la dernière version connue
+    if (cache.release) return cache.release;
+    throw error;
+  }
+}
 
+async function apiRelease() {
   const headers = {
     Accept: 'application/vnd.github+json',
     'User-Agent': 'onvm-ota',
