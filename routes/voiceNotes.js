@@ -32,6 +32,32 @@ const upload = multer({
   limits: { fileSize: 200 * 1024 * 1024 }, // 200MB
 });
 
+let push = null;
+try { push = require("../push"); } catch { push = null; }
+
+async function notifyGroupVoice(groupId, senderId) {
+  if (!push?.sendToUser || !db) return;
+  try {
+    const [group, sender, members] = await Promise.all([
+      db("groups").where({ id: groupId }).first(),
+      db("users").where({ id: senderId }).select("username").first(),
+      db("group_members").where({ group_id: groupId }).select("user_id"),
+    ]);
+    for (const { user_id: memberId } of members) {
+      if (Number(memberId) === Number(senderId)) continue;
+      push.sendToUser(memberId, {
+        type: "message",
+        title: group?.name || "Cercle",
+        body: `${sender?.username || "Quelqu’un"} : 🎤 Message vocal`,
+        url: `/chat/group/${groupId}`,
+        tag: `chat-group-${groupId}`,
+      }).catch(() => undefined);
+    }
+  } catch (e) {
+    console.warn("[voice-notes] notification cercle :", e.message);
+  }
+}
+
 module.exports = function voiceNotesRouter(io) {
   const router = express.Router();
 
@@ -53,8 +79,12 @@ try {
    const rawConvId = req.body.conversation_id ?? req.body.conversationId;
     const userId = req.body.userId ?? req.body.user_id ?? req.body.sender_id ?? null;
 
+    // Vocal dans un cercle : chatId "group_12" ou group_id
+    const groupMatch = String(rawChatId || "").match(/^group_(\d+)$/);
+    const groupId = Number(req.body.group_id) || (groupMatch ? Number(groupMatch[1]) : null);
+
     // 🔒 On choisit un seul identifiant numérique de conversation :
-    const convId = Number.isFinite(Number(rawConvId))
+    const convId = groupId ? null : Number.isFinite(Number(rawConvId)) && rawConvId !== "" && rawConvId != null
       ? Number(rawConvId)
       : Number.isFinite(Number(rawChatId))
       ? Number(rawChatId)
@@ -63,7 +93,13 @@ try {
     if (!userId) {
       return res.status(400).json({ error: "userId/sender_id requis" });
     }
-    if (convId == null) {
+    if (groupId) {
+      const member = await db("group_members").where({ group_id: groupId, user_id: Number(userId) }).first();
+      const group = member ? null : await db("groups").where({ id: groupId }).first();
+      if (!member && Number(group?.created_by) !== Number(userId)) {
+        return res.status(403).json({ error: "Tu ne fais pas partie de ce cercle." });
+      }
+    } else if (convId == null) {
       return res.status(400).json({ error: "conversation_id ou chatId numérique requis" });
     }
     // ✅ Récupérer le fichier quel que soit le nom de champ envoyé
@@ -152,6 +188,7 @@ playUrl = cloudName
    inserted = await db("messages")
      .insert({
     conversation_id: convId,
+       group_id: groupId,
        user_id: Number(userId),
        type: "voice",
        content: null,
@@ -160,7 +197,7 @@ playUrl = cloudName
        duration: duration,
        created_at: new Date(),
      })
-     .returning(["id", "conversation_id", "user_id", "type", "voice_url", "duration", "created_at"]);
+     .returning(["id", "conversation_id", "group_id", "user_id", "type", "voice_url", "duration", "created_at"]);
  } catch (e) {
    console.error("[voice-notes] INSERT messages a échoué:", e.message);
    return res.status(500).json({ error: "Échec de l'enregistrement du message vocal" });
@@ -168,7 +205,8 @@ playUrl = cloudName
 
       // Notification (et push) pour le destinataire
       try {
-        const convo = await db("conversations").where({ id: convId }).first();
+        if (groupId) notifyGroupVoice(groupId, Number(userId));
+        const convo = convId ? await db("conversations").where({ id: convId }).first() : null;
         if (convo) {
           const toUserId =
             Number(convo.sender_id) === Number(userId) ? convo.receiver_id : convo.sender_id;
@@ -201,12 +239,14 @@ playUrl = cloudName
   created_at: inserted[0].created_at,
         content: "",
         media: null,
+        conversation_id: convId,
+        group_id: groupId,
       };
 
       // Room chat:* (compat avec ton code) + room conversation si fournie
       try {
 
-        io?.to(`chat:${convId}`).emit("chat:message", payload);
+        io?.to(`chat:${groupId ? `group_${groupId}` : convId}`).emit("chat:message", payload);
       } catch (e) {
         console.warn("[socket] emit chat:message:", e.message);
       }
@@ -220,6 +260,8 @@ playUrl = cloudName
         duration: duration ?? null,
        id: inserted[0].id,
        conversation_id: inserted[0].conversation_id,
+        group_id: groupId,
+        voice_url: playUrl,
         user_id: inserted[0].user_id,
         type: "voice",
         created_at: inserted[0].created_at,

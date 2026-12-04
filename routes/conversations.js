@@ -87,7 +87,15 @@ router.get('/:userId', async (req, res) => {
     }
 
     if (message.type === 'voice' || message.voice_url) {
-      return 'Message vocal';
+      return '🎤 Message vocal';
+    }
+
+    if (message.type === 'poll') {
+      return `📊 ${message.content || 'Sondage'}`;
+    }
+
+    if (message.type === 'location') {
+      return '📍 Position partagée';
     }
 
     if (message.content) {
@@ -95,7 +103,8 @@ router.get('/:userId', async (req, res) => {
     }
 
     if (message.media) {
-      return 'Média partagé';
+      return { image: '📷 Photo', video: '🎬 Vidéo', audio: '🎵 Audio' }[message.media_type] ||
+        (message.file_name ? `📎 ${message.file_name}` : '📷 Média');
     }
 
     return null;

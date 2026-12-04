@@ -6,19 +6,48 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 
-// 📁 dossier uploads
-const uploadsDir = path.join(__dirname, '..', 'uploads');
-if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
+const cloudinary = require('cloudinary').v2;
+if (process.env.CLOUDINARY_CLOUD_NAME) {
+  cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key: process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET,
+  });
+}
+let push = null;
+try { push = require('../push'); } catch { push = null; }
 
-// 🎛️ stockage pour message media (images/vidéos/audio)
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, uploadsDir),
-  filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname || '');
-    cb(null, `message_${Date.now()}${ext}`);
-  },
-});
-const upload = multer({ storage, limits: { fileSize: 200 * 1024 * 1024 } });
+// Les fichiers ne sont plus gardés sur le disque du serveur (Render les efface
+// à chaque redémarrage) : ils partent sur Cloudinary.
+const storage = multer.memoryStorage();
+const upload = multer({ storage, limits: { fileSize: 100 * 1024 * 1024 } });
+
+function uploadBuffer(file) {
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      { resource_type: 'auto', folder: 'onvm_messages', use_filename: true, unique_filename: true },
+      (error, result) => (error ? reject(error) : resolve(result))
+    );
+    stream.end(file.buffer);
+  });
+}
+
+function mediaKind(mime = '', name = '') {
+  const value = `${mime} ${name}`.toLowerCase();
+  if (/image\//.test(value) || /\.(jpe?g|png|gif|webp|heic|avif)\b/.test(value)) return 'image';
+  if (/video\//.test(value) || /\.(mp4|mov|webm|mkv|3gp)\b/.test(value)) return 'video';
+  if (/audio\//.test(value) || /\.(mp3|m4a|ogg|wav|aac|opus)\b/.test(value)) return 'audio';
+  return 'file';
+}
+
+function safeMediaUrl(value) {
+  try {
+    const url = new URL(String(value || ''));
+    return url.protocol === 'https:' ? url.href : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * POST /api/messages/send
@@ -52,6 +81,10 @@ function ensureMessageExtras() {
         ['pinned_at', (t) => t.timestamp('pinned_at').nullable()],
         ['pinned_by', (t) => t.integer('pinned_by').nullable()],
         ['forwarded', (t) => t.boolean('forwarded').notNullable().defaultTo(false)],
+        ['media_type', (t) => t.string('media_type', 16).nullable()],
+        ['file_name', (t) => t.string('file_name', 255).nullable()],
+        ['file_size', (t) => t.bigInteger('file_size').nullable()],
+        ['metadata', (t) => t.jsonb('metadata').nullable()],
       ];
       for (const [name, add] of columns) {
         if (!(await db.schema.hasColumn('messages', name))) {
@@ -67,6 +100,21 @@ function ensureMessageExtras() {
           t.timestamp('created_at').defaultTo(db.fn.now());
           t.unique(['message_id', 'user_id']);
         });
+      }
+      if (!(await db.schema.hasTable('message_poll_votes'))) {
+        await db.schema.createTable('message_poll_votes', (t) => {
+          t.increments('id').primary();
+          t.integer('message_id').notNullable().index();
+          t.integer('user_id').notNullable();
+          t.integer('option_index').notNullable();
+          t.timestamp('created_at').defaultTo(db.fn.now());
+          t.unique(['message_id', 'user_id', 'option_index']);
+        });
+      }
+      // Les nouveaux types (sondage, position) ne doivent pas être bloqués
+      await db.raw('ALTER TABLE messages DROP CONSTRAINT IF EXISTS messages_type_check').catch(() => undefined);
+      if (!(await db.schema.hasColumn('groups', 'profile_photo'))) {
+        await db.schema.alterTable('groups', (t) => t.text('profile_photo').nullable());
       }
     })().catch((error) => {
       extrasReady = null;
@@ -93,6 +141,10 @@ const MESSAGE_FIELDS = [
   'messages.deleted_at',
   'messages.pinned_at',
   'messages.forwarded',
+  'messages.media_type',
+  'messages.file_name',
+  'messages.file_size',
+  'messages.metadata',
 ];
 
 // Ajoute la citation, les réactions et masque les messages supprimés
@@ -100,6 +152,17 @@ async function enrichMessages(messages) {
   if (!messages.length) return messages;
   const ids = messages.map((m) => m.id);
   const replyIds = [...new Set(messages.map((m) => m.reply_to_id).filter(Boolean))];
+
+  const pollIds = messages.filter((m) => m.type === 'poll').map((m) => m.id);
+  const votes = pollIds.length
+    ? await db('message_poll_votes').select('message_id', 'user_id', 'option_index').whereIn('message_id', pollIds).catch(() => [])
+    : [];
+  const votesByMessage = new Map();
+  for (const v of votes) {
+    const list = votesByMessage.get(v.message_id) || [];
+    list.push({ userId: v.user_id, option: v.option_index });
+    votesByMessage.set(v.message_id, list);
+  }
 
   const [reactions, replies] = await Promise.all([
     db('message_reactions').select('message_id', 'user_id', 'emoji').whereIn('message_id', ids),
@@ -131,6 +194,8 @@ async function enrichMessages(messages) {
       edited: Boolean(m.edited_at) && !deleted,
       pinned: Boolean(m.pinned_at) && !deleted,
       reactions: byMessage.get(m.id) || [],
+      metadata: deleted ? null : m.metadata,
+      votes: m.type === 'poll' ? votesByMessage.get(m.id) || [] : undefined,
       reply_to: reply
         ? {
             id: reply.id,
@@ -141,6 +206,10 @@ async function enrichMessages(messages) {
               ? 'Message supprimé'
               : reply.type === 'voice'
               ? 'Message vocal'
+              : reply.type === 'poll'
+              ? `Sondage : ${reply.content || ''}`
+              : reply.type === 'location'
+              ? 'Position partagée'
               : (reply.content || (reply.media ? 'Photo ou vidéo' : '')).slice(0, 140),
           }
         : null,
@@ -187,89 +256,158 @@ function actorId(req) {
   return Number(req.body?.user_id || req.body?.userId || req.query?.userId) || null;
 }
 
+// Prévient les membres d'un cercle (notification même appli fermée)
+async function notifyGroup(groupId, senderId, message) {
+  if (!push?.sendToUser) return;
+  try {
+    const [group, sender, members] = await Promise.all([
+      db('groups').where({ id: groupId }).first(),
+      db('users').where({ id: senderId }).select('username', 'profilePicture').first(),
+      db('group_members').where({ group_id: groupId }).select('user_id'),
+    ]);
+    const body = `${sender?.username || 'Quelqu’un'} : ${previewText(message)}`.slice(0, 160);
+    for (const { user_id: memberId } of members) {
+      if (Number(memberId) === Number(senderId)) continue;
+      push.sendToUser(memberId, {
+        type: 'message',
+        title: group?.name || 'Cercle',
+        body,
+        url: `/chat/group/${groupId}`,
+        tag: `chat-group-${groupId}`,
+        icon: /^https:/.test(sender?.profilePicture || '') ? sender.profilePicture : undefined,
+      }).catch(() => undefined);
+    }
+  } catch (error) {
+    console.warn('[notifications] cercle :', error.message);
+  }
+}
+
+function previewText(m) {
+  if (!m) return 'Nouveau message';
+  if (m.type === 'voice') return '🎤 Message vocal';
+  if (m.type === 'poll') return `📊 Sondage : ${m.content || ''}`;
+  if (m.type === 'location') return '📍 Position partagée';
+  if (m.content) return m.content;
+  if (m.media_type === 'image') return '📷 Photo';
+  if (m.media_type === 'video') return '🎬 Vidéo';
+  if (m.media_type === 'audio') return '🎵 Audio';
+  if (m.media) return `📎 ${m.file_name || 'Fichier'}`;
+  return 'Nouveau message';
+}
+
+function parseJson(value) {
+  if (!value) return null;
+  if (typeof value === 'object') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
 async function handleSendMessage(req, res) {
   try {
-   const { conversation_id, group_id } = req.body;
-const user_id = Number(req.body.user_id || req.body.sender_id);
+    const conversationId = req.body.conversation_id ? Number(req.body.conversation_id) : null;
+    const groupId = req.body.group_id ? Number(req.body.group_id) : null;
+    const user_id = Number(req.body.user_id || req.body.sender_id);
 
-const conversationId = conversation_id ? Number(conversation_id) : null;
-const groupId = group_id ? Number(group_id) : null;
-    // 🔧 NOUVEAU : on gère type/voice_url/duration
-    const type = (req.body.type || 'text').toLowerCase(); // 'text' | 'voice'
-    const voice_url = (req.body.voice_url || '').trim();  // URL Cloudinary MP3 OU /media/xxx (fallback)
+    const type = String(req.body.type || 'text').toLowerCase();
+    const voice_url = safeMediaUrl(req.body.voice_url);
     const duration = req.body.duration ? Number(req.body.duration) : null;
-
-    const content = (req.body.content || '').trim();
+    const content = String(req.body.content || '').trim().slice(0, 4000);
     const replyToId = Number(req.body.reply_to_id) || null;
     await ensureMessageExtras().catch(() => undefined);
-    // on garde le support fichier pour "media" (images/vidéos) si présent
-    const mediaPath = req.file ? `/uploads/${req.file.filename}` : null;
 
-   if ((!conversationId && !groupId) || !user_id) {
-  return res.status(400).json({
-    error: 'conversation_id ou group_id, et user_id/sender_id requis',
-  });
-}
-
-if (conversationId && groupId) {
-  return res.status(400).json({
-    error: 'Impossible d’envoyer avec conversation_id et group_id en même temps',
-  });
-}
-
-    // 🔧 VALIDATION selon le type
-    if (type === 'text') {
-      if (!content && !mediaPath) {
-        return res.status(400).json({ error: 'Message texte vide : content ou media requis.' });
-      }
-    } else if (type === 'voice') {
-      if (!voice_url) {
-        return res.status(400).json({ error: 'voice_url requis pour un message vocal.' });
-      }
-    } else {
-      return res.status(400).json({ error: "type invalide (attendu: 'text' ou 'voice')." });
+    if ((!conversationId && !groupId) || !user_id) {
+      return res.status(400).json({ error: 'conversation_id ou group_id, et user_id/sender_id requis' });
+    }
+    if (conversationId && groupId) {
+      return res.status(400).json({ error: 'Choisis une seule discussion.' });
+    }
+    if (!(await canAccess({ conversation_id: conversationId, group_id: groupId }, user_id))) {
+      return res.status(403).json({ error: 'Tu ne fais pas partie de cette discussion.' });
     }
 
-    // 🔧 INSERT avec nouvelles colonnes
-   const [message] = await db('messages')
-  .insert({
-    conversation_id: conversationId,
-    group_id: groupId,
-    user_id,
-    type,
-    content: type === 'text' ? content : null,
-    media: type === 'text' ? mediaPath : null,
-    voice_url: type === 'voice' ? voice_url : null,
-    duration: type === 'voice' ? duration : null,
-    created_at: new Date(),
-    ...(replyToId ? { reply_to_id: replyToId } : {}),
-  })
-      .returning([
-  'id',
-  'conversation_id',
-  'group_id',
-  'user_id',
-  'type',
-  'content',
-  'media',
-  'voice_url',
-  'duration',
-  'created_at',
-]);
+    // Pièce jointe : envoyée directement sur Cloudinary par l'appli (media_url)
+    // ou reçue ici (ancien mode) puis envoyée sur Cloudinary.
+    let media = safeMediaUrl(req.body.media_url);
+    let media_type = media ? mediaKind(req.body.media_type, req.body.file_name || media) : null;
+    let file_name = req.body.file_name ? String(req.body.file_name).slice(0, 255) : null;
+    let file_size = Number(req.body.file_size) || null;
+    if (req.body.media_type && ['image', 'video', 'audio', 'file'].includes(req.body.media_type)) {
+      media_type = media ? req.body.media_type : null;
+    }
 
-    // notif destinataire (idempotent)
+    if (!media && req.file) {
+      try {
+        const result = await uploadBuffer(req.file);
+        media = result.secure_url;
+        media_type = mediaKind(req.file.mimetype, req.file.originalname);
+        file_name = String(req.file.originalname || '').slice(0, 255) || null;
+        file_size = req.file.size || null;
+      } catch (error) {
+        console.error('[MESSAGES] Cloudinary :', error.message);
+        return res.status(503).json({ error: 'Le fichier n’a pas pu être envoyé. Réessaie.' });
+      }
+    }
+
+    let metadata = null;
+    if (type === 'text') {
+      if (!content && !media) {
+        return res.status(400).json({ error: 'Message vide.' });
+      }
+    } else if (type === 'voice') {
+      if (!voice_url) return res.status(400).json({ error: 'voice_url requis pour un message vocal.' });
+    } else if (type === 'poll') {
+      const raw = parseJson(req.body.metadata) || {};
+      const options = (Array.isArray(raw.options) ? raw.options : [])
+        .map((o) => String(o || '').trim().slice(0, 80))
+        .filter(Boolean)
+        .slice(0, 10);
+      if (!content || options.length < 2) {
+        return res.status(400).json({ error: 'Un sondage a besoin d’une question et de 2 choix minimum.' });
+      }
+      metadata = { options, multiple: Boolean(raw.multiple) };
+    } else if (type === 'location') {
+      const raw = parseJson(req.body.metadata) || {};
+      const lat = Number(raw.lat);
+      const lng = Number(raw.lng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+        return res.status(400).json({ error: 'Position invalide.' });
+      }
+      metadata = { lat, lng, accuracy: Number(raw.accuracy) || null };
+    } else {
+      return res.status(400).json({ error: 'Type de message inconnu.' });
+    }
+
+    const [inserted] = await db('messages')
+      .insert({
+        conversation_id: conversationId,
+        group_id: groupId,
+        user_id,
+        type,
+        content: ['text', 'poll', 'location'].includes(type) ? content || null : null,
+        media: type === 'text' ? media : null,
+        media_type: type === 'text' ? media_type : null,
+        file_name: type === 'text' ? file_name : null,
+        file_size: type === 'text' ? file_size : null,
+        voice_url: type === 'voice' ? voice_url : null,
+        duration: type === 'voice' ? duration : null,
+        metadata: metadata ? JSON.stringify(metadata) : null,
+        created_at: new Date(),
+        ...(replyToId ? { reply_to_id: replyToId } : {}),
+      })
+      .returning(['id']);
+
+    const message = await loadMessage(inserted.id ?? inserted);
+
+    // Notification : discussion privée (via la table) ou cercle (push direct)
     try {
-      const convo = conversationId
-  ? await db('conversations').where({ id: conversationId }).first()
-  : null;
-      if (convo) {
-        const toUserId = (user_id === convo.sender_id) ? convo.receiver_id : convo.sender_id;
-        if (toUserId && toUserId !== user_id) {
-          // 🔧 snippet adapté (texte, média ou vocal)
-          const snippetBase =
-            type === 'voice' ? '[vocal]'
-            : (content || (mediaPath ? '[media]' : ''));
-
+      if (conversationId) {
+        const convo = await db('conversations').where({ id: conversationId }).first();
+        const toUserId = convo && (Number(user_id) === Number(convo.sender_id) ? convo.receiver_id : convo.sender_id);
+        if (toUserId && Number(toUserId) !== Number(user_id)) {
+          const snippet = type === 'voice' ? '[vocal]' : previewText(message);
           await db('notifications')
             .insert({
               user_id: toUserId,
@@ -277,35 +415,23 @@ if (conversationId && groupId) {
               type: 'message',
               entity_type: 'message',
               entity_id: message.id,
-              metadata: {
-  snippet: (snippetBase || "").slice(0, 120),
-  conversation_id: conversationId,
-},
+              metadata: { snippet: String(snippet).slice(0, 120), conversation_id: conversationId },
             })
-            .onConflict(['type','user_id','actor_id','entity_type','entity_id'])
+            .onConflict(['type', 'user_id', 'actor_id', 'entity_type', 'entity_id'])
             .ignore();
         }
+      } else {
+        notifyGroup(groupId, user_id, message);
       }
     } catch (e) {
       console.warn('[notifications] message non critique:', e.message);
     }
 
-    // Diffusion dans la discussion privée ou le groupe concerné.
-try {
-  const chatId = groupId
-    ? `group_${groupId}`
-    : String(conversationId);
-
-  const full = (await loadMessage(message.id).catch(() => null)) || message;
-  req.io?.to(`chat:${chatId}`).emit('chat:message', {
-    ...full,
-    group_id: groupId,
-    conversation_id: conversationId,
-    sender_id: user_id,
-  });
-} catch (error) {
-  console.warn('[socket] Diffusion message :', error.message);
-}
+    try {
+      req.io?.to(roomOf(message)).emit('chat:message', { ...message, sender_id: user_id });
+    } catch (error) {
+      console.warn('[socket] Diffusion message :', error.message);
+    }
 
     return res.status(201).json(message);
   } catch (err) {
@@ -313,6 +439,79 @@ try {
     return res.status(500).json({ error: "Erreur lors de l'enregistrement du message" });
   }
 }
+
+/* ---------- Signature pour envoyer un fichier directement sur Cloudinary ---------- */
+router.get('/upload-signature', (req, res) => {
+  if (!process.env.CLOUDINARY_API_SECRET) {
+    return res.status(503).json({ error: 'Stockage des fichiers non configuré.' });
+  }
+  const params = { folder: 'onvm_messages', timestamp: Math.round(Date.now() / 1000) };
+  const signature = cloudinary.utils.api_sign_request(params, process.env.CLOUDINARY_API_SECRET);
+  res.json({
+    cloudName: process.env.CLOUDINARY_CLOUD_NAME,
+    apiKey: process.env.CLOUDINARY_API_KEY,
+    ...params,
+    signature,
+  });
+});
+
+/* ---------- Médias, fichiers et liens d'une discussion ---------- */
+router.get('/library', async (req, res) => {
+  const userId = actorId(req);
+  const conversationId = Number(req.query.conversation_id) || null;
+  const groupId = Number(req.query.group_id) || null;
+  try {
+    await ensureMessageExtras();
+    if (!(await canAccess({ conversation_id: conversationId, group_id: groupId }, userId))) {
+      return res.status(403).json({ error: 'Accès refusé.' });
+    }
+    const rows = await db('messages')
+      .select(MESSAGE_FIELDS)
+      .where(conversationId ? { conversation_id: conversationId } : { group_id: groupId })
+      .whereNull('deleted_at')
+      .andWhere(function () {
+        this.whereNotNull('media')
+          .orWhereNotNull('voice_url')
+          .orWhere('content', 'ilike', '%http%')
+          .orWhere('type', 'location');
+      })
+      .orderBy('created_at', 'desc')
+      .limit(300);
+    res.json(rows);
+  } catch (error) {
+    console.error('[MESSAGES] Médiathèque :', error.message);
+    res.status(500).json({ error: 'Chargement impossible.' });
+  }
+});
+
+/* ---------- Voter dans un sondage ---------- */
+router.post('/:id/vote', async (req, res) => {
+  const userId = actorId(req);
+  const option = Number(req.body?.option);
+  try {
+    await ensureMessageExtras();
+    const raw = await db('messages').where({ id: req.params.id }).first();
+    if (!raw || raw.type !== 'poll') return res.status(404).json({ error: 'Sondage introuvable.' });
+    if (!(await canAccess(raw, userId))) return res.status(403).json({ error: 'Accès refusé.' });
+    const meta = parseJson(raw.metadata) || {};
+    if (!Number.isInteger(option) || option < 0 || option >= (meta.options || []).length) {
+      return res.status(400).json({ error: 'Choix invalide.' });
+    }
+    const mine = await db('message_poll_votes').where({ message_id: raw.id, user_id: userId });
+    if (mine.some((v) => v.option_index === option)) {
+      await db('message_poll_votes').where({ message_id: raw.id, user_id: userId, option_index: option }).del();
+    } else {
+      if (!meta.multiple) await db('message_poll_votes').where({ message_id: raw.id, user_id: userId }).del();
+      await db('message_poll_votes').insert({ message_id: raw.id, user_id: userId, option_index: option });
+    }
+    const message = await loadMessage(raw.id);
+    emitUpdate(req, message);
+    res.json(message);
+  } catch (error) {
+    console.error('[MESSAGES] Vote :', error.message);
+    res.status(500).json({ error: 'Vote impossible.' });
+  }
+});
 
 
 // ➜ expose les deux chemins, ancien et nouveau
@@ -435,6 +634,10 @@ router.post('/:id/forward', async (req, res) => {
         media: raw.media,
         voice_url: raw.voice_url,
         duration: raw.duration,
+        media_type: raw.media_type,
+        file_name: raw.file_name,
+        file_size: raw.file_size,
+        metadata: raw.metadata ? JSON.stringify(parseJson(raw.metadata)) : null,
         forwarded: true,
         created_at: new Date(),
       })
