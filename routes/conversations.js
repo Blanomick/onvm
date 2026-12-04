@@ -82,6 +82,10 @@ router.get('/:userId', async (req, res) => {
   function messagePreview(message) {
     if (!message) return null;
 
+    if (message.deleted_at) {
+      return 'Message supprimé';
+    }
+
     if (message.type === 'voice' || message.voice_url) {
       return 'Message vocal';
     }
