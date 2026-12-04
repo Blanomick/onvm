@@ -890,26 +890,64 @@ router.get('/:id/comments', async (req, res) => {
 
 
 router.delete('/:publicationId', async (req, res) => {
-  const { publicationId } = req.params;
-  const { userId } = req.body;
+  const publicationId = Number(req.params.publicationId);
+  // Qui supprime : d'abord le jeton de connexion, sinon userId (corps ou adresse)
+  let userId = null;
+  try {
+    const token = (req.header('Authorization') || '').replace(/^Bearer\s+/i, '');
+    if (token) userId = Number(require('jsonwebtoken').verify(token, process.env.JWT_SECRET)?.id) || null;
+  } catch {
+    userId = null;
+  }
+  if (!userId) userId = Number(req.body?.userId || req.query?.userId) || null;
 
-  if (!userId) {
+  if (!userId || !publicationId) {
     return res.status(400).json({ message: "L'ID de l'utilisateur est requis." });
   }
 
   try {
-   
+    const publication = await db('publications').where({ id: publicationId }).first();
+    if (!publication) return res.status(404).json({ message: 'Publication introuvable.' });
+    if (Number(publication.userId) !== userId) {
+      return res.status(403).json({ message: "Vous n'êtes pas autorisé à supprimer cette publication." });
+    }
 
-    const deletedPublication = await db('publications')
-  .where({ id: publicationId, userId: userId })
-  .del();
+    // Supprime aussi tout ce qui dépend de la publication (sinon la base refuse)
+    await db.transaction(async (trx) => {
+      const safe = async (fn) => {
+        await trx.raw('SAVEPOINT onvm_del');
+        try {
+          await fn();
+          await trx.raw('RELEASE SAVEPOINT onvm_del');
+        } catch (e) {
+          await trx.raw('ROLLBACK TO SAVEPOINT onvm_del');
+        }
+      };
+      await safe(() =>
+        trx('replies')
+          .whereIn('commentId', trx('commentaires').select('id').where({ publicationId }))
+          .del()
+      );
+      await safe(() => trx('commentaires').where({ publicationId }).del());
+      await safe(() => trx('likes').where({ publicationId }).del());
+      await safe(() => trx('retweets').where({ publicationId }).del());
+      await safe(() =>
+        trx('notifications')
+          .whereIn('entity_type', ['publication', 'post', 'comment', 'like'])
+          .andWhere({ entity_id: publicationId })
+          .del()
+      );
+      await trx('publications').where({ id: publicationId }).del();
+    });
 
-  
-  if (deletedPublication === 0) {
-    return res.status(403).json({ message: "Vous n'êtes pas autorisé à supprimer cette publication." });
-  }
-  
-    res.status(200).json({ message: 'Publication supprimée avec succès.' });
+    // Retire la publication en direct de tous les écrans ouverts
+    try {
+      req.io?.emit('publication:deleted', { id: publicationId });
+    } catch {
+      // ignore
+    }
+
+    res.status(200).json({ message: 'Publication supprimée avec succès.', id: publicationId });
   } catch (err) {
     console.error('[ERREUR] Erreur lors de la suppression de la publication :', err);
     res.status(500).json({ message: 'Erreur lors de la suppression de la publication.', error: err.message });
