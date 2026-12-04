@@ -24,13 +24,158 @@ const uploadStory = multer({ storage }).fields([
 
 
 
+
+const jwt = require('jsonwebtoken');
+
+function viewerOf(req) {
+  const token = (req.header('Authorization') || '').replace(/^Bearer\s+/i, '');
+  if (token) {
+    try {
+      return Number(jwt.verify(token, process.env.JWT_SECRET)?.id) || null;
+    } catch {
+      // ignore
+    }
+  }
+  return Number(req.query.viewer || req.query.userId) || null;
+}
+
+// Colonnes des nouvelles stories (texte posé, stickers, musique, audience)
+let extrasReady = null;
+function ensureStoryExtras() {
+  if (!extrasReady) {
+    extrasReady = (async () => {
+      for (const [column, add] of [
+        ['background', (t) => t.string('background', 40).nullable()],
+        ['font', (t) => t.string('font', 20).nullable()],
+        ['overlays', (t) => t.jsonb('overlays').nullable()],
+        ['music', (t) => t.jsonb('music').nullable()],
+        ['audience', (t) => t.string('audience', 12).notNullable().defaultTo('followers')],
+        ['circle_id', (t) => t.integer('circle_id').nullable()],
+      ]) {
+        if (!(await db.schema.hasColumn('stories', column))) await db.schema.alterTable('stories', add);
+      }
+      if (!(await db.schema.hasTable('close_friends'))) {
+        await db.schema.createTable('close_friends', (t) => {
+          t.integer('user_id').notNullable();
+          t.integer('friend_id').notNullable();
+          t.primary(['user_id', 'friend_id']);
+        });
+      }
+    })().catch((error) => {
+      extrasReady = null;
+      throw error;
+    });
+  }
+  return extrasReady;
+}
+
+function cleanJson(value, max = 20000) {
+  if (value == null || value === '') return null;
+  try {
+    const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+    const text = JSON.stringify(parsed);
+    return text.length > max ? null : text;
+  } catch {
+    return null;
+  }
+}
+
+// Qui peut voir quoi : abonnés (tout le monde), cercle proche, ou un cercle
+async function visibleTo(viewer, stories) {
+  const needsClose = stories.some((s) => s.audience === 'close');
+  const needsCircle = stories.some((s) => s.audience === 'circle');
+  const close = needsClose && viewer
+    ? new Set((await db('close_friends').where({ friend_id: viewer }).pluck('user_id')).map(Number))
+    : new Set();
+  const circles = needsCircle && viewer
+    ? new Set((await db('group_members').where({ user_id: viewer }).pluck('group_id')).map(Number))
+    : new Set();
+  return stories.filter((s) => {
+    if (Number(s.userId) === Number(viewer)) return true;
+    if (!s.audience || s.audience === 'followers') return true;
+    if (s.audience === 'close') return close.has(Number(s.userId));
+    if (s.audience === 'circle') return circles.has(Number(s.circle_id));
+    return false;
+  });
+}
+
+// Mon cercle proche + mes cercles (pour choisir qui voit la story)
+router.get('/audiences', async (req, res) => {
+  const me = viewerOf(req);
+  if (!me) return res.status(401).json({ error: 'Reconnecte-toi.' });
+  try {
+    await ensureStoryExtras();
+    const [close, people, circles] = await Promise.all([
+      db('close_friends').where({ user_id: me }).pluck('friend_id'),
+      db('users')
+        .select('users.id', 'users.username', 'users.profilePicture')
+        .whereIn('users.id', function () {
+          this.select('followerId').from('follows').where({ followingId: me })
+            .union(function () {
+              this.select('followingId').from('follows').where({ followerId: me });
+            });
+        })
+        .orderBy('users.username')
+        .limit(500),
+      db('groups')
+        .select('groups.id', 'groups.name')
+        .whereIn('groups.id', db('group_members').select('group_id').where({ user_id: me }))
+        .orWhere('groups.created_by', me)
+        .orderBy('groups.name'),
+    ]);
+    res.json({ closeFriends: close.map(Number), people, circles });
+  } catch (err) {
+    console.error('[STORIES] audiences :', err.message);
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+router.put('/close-friends', async (req, res) => {
+  const me = viewerOf(req);
+  if (!me) return res.status(401).json({ error: 'Reconnecte-toi.' });
+  const ids = [...new Set((Array.isArray(req.body?.ids) ? req.body.ids : []).map(Number).filter((id) => id && id !== me))].slice(0, 500);
+  try {
+    await ensureStoryExtras();
+    await db.transaction(async (trx) => {
+      await trx('close_friends').where({ user_id: me }).del();
+      if (ids.length) await trx('close_friends').insert(ids.map((friend_id) => ({ user_id: me, friend_id })));
+    });
+    res.json({ closeFriends: ids });
+  } catch (err) {
+    console.error('[STORIES] cercle proche :', err.message);
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+router.delete('/:storyId', async (req, res) => {
+  const me = viewerOf(req);
+  if (!me) return res.status(401).json({ error: 'Reconnecte-toi.' });
+  try {
+    const story = await db('stories').where({ id: req.params.storyId }).first();
+    if (!story) return res.status(404).json({ error: 'Story introuvable.' });
+    if (Number(story.userId) !== me) return res.status(403).json({ error: 'Ce n’est pas ta story.' });
+    await db('story_views').where({ story_id: story.id }).del().catch(() => undefined);
+    await db('story_comments').where({ story_id: story.id }).del().catch(() => undefined);
+    await db('story_likes').where({ storyId: story.id }).del().catch(() => undefined);
+    await db('stories').where({ id: story.id }).del();
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[STORIES] suppression :', err.message);
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
 // ✅ GET toutes les stories avec URL formatée
 router.get('/', async (req, res) => {
   try {
-    const stories = await db('stories')
+    await ensureStoryExtras().catch(() => undefined);
+    // Une story vit 24 h
+    const all = await db('stories')
       .select('stories.*', 'users.username', 'users.profilePicture')
       .leftJoin('users', 'stories.userId', 'users.id')
+      .where('stories.created_at', '>', new Date(Date.now() - 24 * 60 * 60 * 1000))
       .orderBy('stories.created_at', 'desc');
+    const stories = await visibleTo(viewerOf(req), all);
 
  const formattedStories = stories.map(story => ({
    ...story,
@@ -61,8 +206,9 @@ router.post('/', uploadStory, async (req, res) => {
   console.log('[STORIES POST] body keys=', Object.keys(req.body));
   console.log('[STORIES POST] has files=', !!req.files);
 
-  const { userId, type, text, backgroundColor, tags } = req.body;
-  let mediaUrl = null;
+  const { userId, type, text } = req.body;
+  let mediaUrl = /^https:\/\/res\.cloudinary\.com\//.test(String(req.body.mediaUrl || '')) ? req.body.mediaUrl : null;
+  await ensureStoryExtras().catch(() => undefined);
 
 if (!userId || !type) {
   const manquants = [];
@@ -101,9 +247,19 @@ const insertData = {
   userId,
   type,
   media: mediaUrl,
-  text: text || null,
+  text: text ? String(text).slice(0, 1000) : null,
   created_at: new Date(),
 };
+if (req.body.background) insertData.background = String(req.body.background).slice(0, 40);
+if (req.body.font) insertData.font = String(req.body.font).slice(0, 20);
+const overlays = cleanJson(req.body.overlays);
+if (overlays) insertData.overlays = overlays;
+const music = cleanJson(req.body.music, 4000);
+if (music) insertData.music = music;
+if (['followers', 'close', 'circle'].includes(req.body.audience)) insertData.audience = req.body.audience;
+if (insertData.audience === 'circle') insertData.circle_id = Number(req.body.circleId) || null;
+if (!['image', 'video', 'text', 'audio'].includes(type)) return res.status(400).json({ error: 'Type de story invalide.' });
+if (type !== 'text' && !mediaUrl) return res.status(400).json({ error: 'Photo ou vidéo manquante.' });
 
 // ⚠️ Si ta BDD a vraiment ces colonnes, décommente prudemment.
 // if (typeof backgroundColor === 'string') insertData.backgroundColor = backgroundColor;
