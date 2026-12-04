@@ -5,7 +5,7 @@ const jwt = require('jsonwebtoken');
 const db = require('../db'); // Import de la connexion PostgreSQL
 
 const router = express.Router();
-const JWT_SECRET = process.env.JWT_SECRET || 'onvm_secret_key'; // Clé secrète pour JWT
+const JWT_SECRET = process.env.JWT_SECRET; // jamais de clé écrite dans le code (dépôt public)
 
 // Liste des emails d'administrateurs autorisés
 const adminEmails = ['mamboisrael3@gmail.com', 'kingxmambo@gmail.com'];

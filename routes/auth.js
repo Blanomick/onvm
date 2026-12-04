@@ -4,7 +4,17 @@ const jwt = require('jsonwebtoken');
 const db = require('../db'); // Connexion à PostgreSQL
 const router = express.Router();
 
-const JWT_SECRET = process.env.JWT_SECRET || "wgzfjViViKh1FxKH03Nx13qQO45Oenq89FZ8QB/WqTo";
+const crypto = require('crypto');
+const { sendMail, mailerConfigured } = require('../utils/mailer');
+
+// La clé doit venir de Render (variable JWT_SECRET), jamais du code :
+// ce dépôt est public, une clé écrite ici permettrait de se connecter à
+// n'importe quel compte.
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+  console.error('[AUTH] JWT_SECRET absent : les connexions sont impossibles tant qu’il n’est pas défini sur Render.');
+}
+const FRONTEND_URL = (process.env.FRONTEND_URL || 'https://onv.netlify.app').replace(/\/+$/, '');
 
 // 🔹 Fonction pour créer un jeton JWT sécurisé
 const createToken = (user) => {
@@ -71,7 +81,7 @@ if (referral_code) {
 
     } catch (error) {
         console.error('[ERREUR] Inscription échouée :', error.stack);
-        res.status(500).json({ message: 'Erreur serveur.', error: error.stack });
+        res.status(500).json({ message: 'Erreur serveur. Réessaie dans un instant.' });
     }
 });
 
@@ -85,14 +95,11 @@ router.post('/login', async (req, res) => {
         }
 
         // Récupérer l'utilisateur
-        const user = await db('users').where({ email }).first();
-        if (!user) {
-            return res.status(404).json({ message: 'Utilisateur non trouvé.' });
-        }
-
-        const isMatch = await bcrypt.compare(password, user.password);
-        if (!isMatch) {
-            return res.status(400).json({ message: 'Mot de passe incorrect.' });
+        // Même message dans les deux cas : on ne révèle pas quels e-mails ont un compte
+        const user = await db('users').whereRaw('LOWER(email) = ?', [String(email).trim().toLowerCase()]).first();
+        const isMatch = user ? await bcrypt.compare(password, user.password || '') : false;
+        if (!user || !isMatch) {
+            return res.status(400).json({ message: 'E-mail ou mot de passe incorrect.' });
         }
 
         const token = createToken(user);
@@ -102,7 +109,7 @@ router.post('/login', async (req, res) => {
 
     } catch (error) {
         console.error("[ERREUR] Connexion échouée :", error);
-        res.status(500).json({ message: 'Erreur serveur.', error: error.stack });
+        res.status(500).json({ message: 'Erreur serveur. Réessaie dans un instant.' });
     }
 });
 
@@ -148,30 +155,147 @@ router.get('/me', verifyToken, async (req, res) => {
     }
 });
 
-// 🔹 RÉINITIALISATION DU MOT DE PASSE
-router.post('/reset-password', async (req, res) => {
+// 🔹 MOT DE PASSE OUBLIÉ (lien secret par e-mail, valable 1 heure)
+let resetReady = null;
+function ensureResetTable() {
+    if (!resetReady) {
+        resetReady = (async () => {
+            if (!(await db.schema.hasTable('password_resets'))) {
+                await db.schema.createTable('password_resets', (t) => {
+                    t.increments('id').primary();
+                    t.integer('user_id').notNullable().index();
+                    t.string('token_hash', 64).notNullable().unique();
+                    t.timestamp('expires_at').notNullable();
+                    t.timestamp('used_at').nullable();
+                    t.timestamp('created_at').defaultTo(db.fn.now());
+                });
+            }
+        })().catch((error) => {
+            resetReady = null;
+            throw error;
+        });
+    }
+    return resetReady;
+}
+
+const hashToken = (token) => crypto.createHash('sha256').update(token).digest('hex');
+const resetAttempts = new Map(); // limite simple : 3 demandes / 15 min par e-mail
+
+router.post('/forgot-password', async (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    // Réponse identique que le compte existe ou non
+    const answer = { message: 'Si un compte existe avec cet e-mail, un lien vient d’être envoyé.' };
+    if (!email) return res.status(400).json({ message: 'Indique ton adresse e-mail.' });
+    if (!mailerConfigured()) {
+        console.error('[AUTH] Mot de passe oublié : aucun service e-mail configuré.');
+        return res.status(503).json({ message: 'L’envoi d’e-mails n’est pas encore activé. Contacte le support.' });
+    }
+
+    const now = Date.now();
+    const recent = (resetAttempts.get(email) || []).filter((t) => now - t < 15 * 60000);
+    if (recent.length >= 3) return res.json(answer);
+    resetAttempts.set(email, [...recent, now]);
+
     try {
-        const { email, newPassword } = req.body;
+        await ensureResetTable();
+        const user = await db('users').whereRaw('LOWER(email) = ?', [email]).first();
+        if (!user) return res.json(answer);
 
-        if (!email || !newPassword) {
-            return res.status(400).json({ message: 'Email et nouveau mot de passe requis.' });
-        }
+        const token = crypto.randomBytes(32).toString('base64url');
+        await db('password_resets').where({ user_id: user.id }).whereNull('used_at').update({ used_at: new Date() });
+        await db('password_resets').insert({
+            user_id: user.id,
+            token_hash: hashToken(token),
+            expires_at: new Date(now + 60 * 60000),
+        });
 
-        const hashedPassword = await bcrypt.hash(newPassword, 10);
-        const updated = await db('users')
-            .where({ email })
-            .update({ password: hashedPassword })
-            .returning(['id']);
-
-        if (!updated || updated.length === 0) {
-            return res.status(404).json({ message: 'Utilisateur non trouvé.' });
-        }
-
-        res.status(200).json({ message: 'Mot de passe mis à jour avec succès.' });
-
+        const link = `${FRONTEND_URL}/reset-password?token=${encodeURIComponent(token)}`;
+        const name = String(user.username || '').replace(/[<>&"]/g, '');
+        await sendMail({
+            to: user.email,
+            subject: 'Réinitialise ton mot de passe ONVM',
+            text: `Bonjour ${name},\n\nPour choisir un nouveau mot de passe, ouvre ce lien (valable 1 heure) :\n${link}\n\nSi tu n'as rien demandé, ignore cet e-mail.`,
+            html: `<div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;color:#0a0a0b">
+              <h2 style="margin:0 0 12px">Bonjour ${name},</h2>
+              <p>Tu as demandé à changer ton mot de passe ONVM.</p>
+              <p style="margin:24px 0"><a href="${link}" style="background:#7c5cff;color:#fff;padding:14px 22px;border-radius:12px;text-decoration:none;font-weight:bold">Choisir un nouveau mot de passe</a></p>
+              <p style="color:#5f5f68;font-size:13px">Ce lien est valable 1 heure. Si tu n’as rien demandé, ignore cet e-mail : ton mot de passe ne change pas.</p>
+            </div>`,
+        });
+        res.json(answer);
     } catch (error) {
-        console.error("[ERREUR] Erreur lors de la réinitialisation du mot de passe :", error);
-        res.status(500).json({ message: 'Erreur serveur.', error: error.message });
+        console.error('[AUTH] Mot de passe oublié :', error.message);
+        res.status(500).json({ message: 'Envoi impossible pour le moment. Réessaie plus tard.' });
+    }
+});
+
+router.post('/reset-password', async (req, res) => {
+    const token = String(req.body?.token || '');
+    const password = String(req.body?.password || req.body?.newPassword || '');
+    if (!token) return res.status(400).json({ message: 'Lien invalide. Refais une demande.' });
+    if (password.length < 8) return res.status(400).json({ message: 'Le mot de passe doit faire au moins 8 caractères.' });
+    try {
+        await ensureResetTable();
+        const reset = await db('password_resets').where({ token_hash: hashToken(token) }).first();
+        if (!reset || reset.used_at || new Date(reset.expires_at).getTime() < Date.now()) {
+            return res.status(400).json({ message: 'Ce lien a expiré ou a déjà servi. Refais une demande.' });
+        }
+        await db('users').where({ id: reset.user_id }).update({ password: await bcrypt.hash(password, 10) });
+        await db('password_resets').where({ id: reset.id }).update({ used_at: new Date() });
+        res.json({ message: 'Mot de passe changé. Tu peux te connecter.' });
+    } catch (error) {
+        console.error('[AUTH] Réinitialisation :', error.message);
+        res.status(500).json({ message: 'Erreur serveur. Réessaie.' });
+    }
+});
+
+// 🔹 CONNEXION AVEC GOOGLE (jeton vérifié auprès de Google)
+router.post('/google', async (req, res) => {
+    const clientId = process.env.GOOGLE_CLIENT_ID;
+    const credential = String(req.body?.credential || '');
+    if (!clientId) return res.status(503).json({ message: 'La connexion Google n’est pas activée.' });
+    if (!credential) return res.status(400).json({ message: 'Jeton Google manquant.' });
+    try {
+        const { google } = require('googleapis');
+        const ticket = await new google.auth.OAuth2(clientId).verifyIdToken({ idToken: credential, audience: clientId });
+        const payload = ticket.getPayload();
+        if (!payload?.email || payload.email_verified === false) {
+            return res.status(400).json({ message: 'Compte Google sans e-mail vérifié.' });
+        }
+        const email = payload.email.toLowerCase();
+
+        let user = await db('users').whereRaw('LOWER(email) = ?', [email]).first();
+        let created = false;
+        if (!user) {
+            // Pseudo unique à partir du nom Google
+            const base = String(payload.given_name || payload.name || email.split('@')[0])
+                .normalize('NFD').replace(/[̀-ͯ]/g, '')
+                .replace(/[^A-Za-z0-9_.]/g, '').slice(0, 20) || 'membre';
+            let username = base;
+            for (let i = 0; i < 5 && (await db('users').where({ username }).first()); i += 1) {
+                username = `${base}${Math.floor(1000 + Math.random() * 9000)}`;
+            }
+            const [inserted] = await db('users')
+                .insert({
+                    username,
+                    email,
+                    password: await bcrypt.hash(crypto.randomBytes(24).toString('hex'), 10),
+                    profilePicture: payload.picture || 'https://onvm.org/uploads/default-profile.png',
+                    bio: '',
+                    isAdmin: false,
+                    referral_code: username + Math.floor(1000 + Math.random() * 9000),
+                })
+                .returning(['id']);
+            user = await db('users').where({ id: inserted.id ?? inserted }).first();
+            created = true;
+        }
+
+        const token = createToken(user);
+        delete user.password;
+        res.json({ message: 'Connexion réussie.', user, token, created });
+    } catch (error) {
+        console.error('[AUTH] Google :', error.message);
+        res.status(401).json({ message: 'Connexion Google refusée. Réessaie.' });
     }
 });
 

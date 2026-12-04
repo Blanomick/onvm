@@ -223,13 +223,24 @@ router.post('/follow', async (req, res) => {
     // 👉 Insertion dans la table follows
     await db('follows').insert({ followerId, followingId });
 
-   await db('notifications').insert({
-  actor_id: followerId,
-  user_id: followingId,
-  type: 'follow',
-  content: `${followerUsername} vous suit.`,
-  created_at: new Date(),
-});
+    // Notification (non bloquante : l'abonnement est déjà enregistré)
+    try {
+      const follower = await db('users').select('username').where({ id: followerId }).first();
+      await db('notifications')
+        .insert({
+          actor_id: followerId,
+          user_id: followingId,
+          type: 'follow',
+          entity_type: 'user',
+          entity_id: Number(followerId),
+          metadata: { actor_username: follower?.username ?? null },
+          created_at: new Date(),
+        })
+        .onConflict(['type', 'user_id', 'actor_id', 'entity_type', 'entity_id'])
+        .ignore();
+    } catch (notifError) {
+      console.warn('[SUIVI] Notification non critique :', notifError.message);
+    }
 
 
     console.log(`[SUCCÈS] L'utilisateur ${followerId} suit maintenant ${followingId}`);

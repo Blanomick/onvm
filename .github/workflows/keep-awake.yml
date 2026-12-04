@@ -1,0 +1,26 @@
+# Garde le serveur Render éveillé (l'offre gratuite s'endort après 15 min
+# sans visite : l'appli met alors 30 à 50 s à répondre et le moment du
+# jour peut ne pas prévenir les gens). GitHub le visite toutes les 10 min.
+name: Garder le serveur éveillé
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Visiter le serveur
+        run: |
+          for i in 1 2 3; do
+            if curl -fsS --max-time 90 -o /dev/null -w "HTTP %{http_code} en %{time_total}s\n" "${SERVER_URL:-https://onvm-z085.onrender.com}/"; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Le serveur ne répond pas (il est peut-être en train de redémarrer)."
+        env:
+          SERVER_URL: ${{ vars.SERVER_URL }}

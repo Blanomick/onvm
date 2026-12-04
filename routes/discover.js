@@ -97,6 +97,39 @@ router.get('/user/:username', async (req, res) => {
   }
 });
 
+// Personnes à suivre (accueil des nouveaux) : les plus suivies, celles de
+// la même commune d'abord, sans soi-même ni celles déjà suivies
+router.get('/suggestions', async (req, res) => {
+  const userId = Number(req.query.userId) || userIdFromToken(req) || null;
+  const commune = String(req.query.commune || '');
+  try {
+    await ensureCommuneColumn().catch(() => undefined);
+    const already = userId
+      ? (await db('follows').where({ followerId: userId }).pluck('followingId')).map(Number)
+      : [];
+    const exclude = [...already, userId].filter(Boolean);
+
+    const query = db('users')
+      .select('users.id', 'users.username', 'users.profilePicture', 'users.bio', 'users.commune')
+      .count('follows.followerId as followers')
+      .leftJoin('follows', 'follows.followingId', 'users.id')
+      .whereNotNull('users.username')
+      .groupBy('users.id')
+      .limit(12);
+    if (exclude.length) query.whereNotIn('users.id', exclude);
+    if (COMMUNES.includes(commune)) {
+      query.orderByRaw('CASE WHEN users.commune = ? THEN 0 ELSE 1 END', [commune]);
+    }
+    query.orderBy('followers', 'desc').orderBy('users.id', 'desc');
+
+    const people = await query;
+    res.json(people.map((person) => ({ ...person, followers: Number(person.followers) })));
+  } catch (error) {
+    console.error('[DISCOVER] Suggestions :', error.message);
+    res.json([]);
+  }
+});
+
 // Liste des communes
 router.get('/communes', (req, res) => res.json(COMMUNES));
 
