@@ -346,6 +346,36 @@ module.exports = function installMoments(app, db, push) {
     }
   });
 
+  // Profil : série et nombre de moments (tout le monde) ;
+  // les photos des moments passés seulement pour le propriétaire
+  router.get('/user/:id', async (req, res) => {
+    const userId = Number(req.params.id);
+    if (!userId) return res.status(400).json({ error: 'Profil invalide.' });
+    try {
+      await ensureTables();
+      const viewer = userIdFromToken(req);
+      const [total, streak] = await Promise.all([
+        db('moment_posts').where({ user_id: userId }).count('* as n').first(),
+        streakOf(userId),
+      ]);
+      const result = { userId, total: Number(total?.n || 0), streak };
+      if (viewer === userId) {
+        result.recent = (
+          await db('moment_posts')
+            .join('moments', 'moments.id', 'moment_posts.moment_id')
+            .select('moment_posts.id', 'moments.day', 'moments.prompt', 'moment_posts.media_url', 'moment_posts.late')
+            .where('moment_posts.user_id', userId)
+            .orderBy('moments.day', 'desc')
+            .limit(60)
+        ).map((row) => ({ id: row.id, day: row.day, prompt: row.prompt, mediaUrl: row.media_url, late: row.late }));
+      }
+      res.json(result);
+    } catch (error) {
+      console.error('[MOMENTS] profil :', error.message);
+      res.status(500).json({ error: 'Indisponible.' });
+    }
+  });
+
   app.use('/api/moments', router);
 
   // Déclenchement : notification à tout le monde à l'heure surprise
