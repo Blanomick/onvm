@@ -21,7 +21,7 @@ const createToken = (user) => {
     return jwt.sign(
         { id: user.id, email: user.email, username: user.username },
         JWT_SECRET,
-        { expiresIn: '7d' }
+        { expiresIn: '60d' } // renouvelé automatiquement par l'appli (/refresh)
     );
 };
 
@@ -135,6 +135,19 @@ const verifyToken = (req, res, next) => {
         res.status(500).json({ message: 'Erreur serveur.', error: error.message });
     }
 };
+
+// 🔹 RENOUVELER LA SESSION (tant que la clé actuelle est encore valable)
+router.post('/refresh', verifyToken, async (req, res) => {
+    try {
+        const user = await db('users').where({ id: req.user.id }).first();
+        if (!user) return res.status(401).json({ message: 'Compte introuvable.' });
+        delete user.password;
+        res.json({ token: createToken(user), user });
+    } catch (error) {
+        console.error('[AUTH] Renouvellement :', error.message);
+        res.status(500).json({ message: 'Erreur serveur.' });
+    }
+});
 
 // 🔹 RÉCUPÉRATION DES INFORMATIONS DE L'UTILISATEUR CONNECTÉ
 router.get('/me', verifyToken, async (req, res) => {
