@@ -11,7 +11,7 @@ const jwt = require('jsonwebtoken');
 const ON_TIME_MINUTES = 10;
 const WINDOW_START_HOUR = 10; // UTC
 const WINDOW_END_HOUR = 20; // UTC
-const REACTIONS = ['wow', 'miam', 'haha', 'top'];
+const REACTIONS = ['wow', 'miam', 'haha', 'top', 'love'];
 
 const PROMPTS = [
   'Ce que tu manges, maintenant',
@@ -273,6 +273,47 @@ module.exports = function installMoments(app, db, push) {
     } catch (error) {
       console.error('[MOMENTS] post :', error.message);
       res.status(500).json({ error: 'Envoi impossible.' });
+    }
+  });
+
+  // Bulles du moment (en haut d'Autour) : qui de mes cercles a posté aujourd'hui.
+  // Avant d'avoir posté : seulement les noms et photos de profil (verrouillé).
+  router.get('/today/bubbles', requireUser, async (req, res) => {
+    try {
+      const moment = await momentFor(today());
+      const state = stateOf(moment);
+      const start = new Date(moment.starts_at).getTime();
+      const following = await db('follows').where({ followerId: req.userId }).pluck('followingId');
+      const ids = [...new Set([...following.map(Number), req.userId])];
+      const [posts, mine, streak, count] = await Promise.all([
+        state === 'waiting'
+          ? []
+          : db('moment_posts')
+              .select('moment_posts.id', 'moment_posts.user_id', 'moment_posts.created_at', 'users.username', 'users.profilePicture')
+              .join('users', 'users.id', 'moment_posts.user_id')
+              .where('moment_posts.moment_id', moment.id)
+              .whereIn('moment_posts.user_id', ids)
+              .orderBy('moment_posts.created_at', 'desc')
+              .limit(60),
+        db('moment_posts').where({ moment_id: moment.id, user_id: req.userId }).first(),
+        streakOf(req.userId),
+        db('moment_posts').where({ moment_id: moment.id }).count('* as n').first(),
+      ]);
+      res.json({
+        state,
+        prompt: state === 'waiting' ? null : moment.prompt,
+        startsAt: state === 'waiting' ? null : start,
+        onTimeUntil: state === 'waiting' ? null : start + ON_TIME_MINUTES * 60000,
+        posted: Boolean(mine),
+        streak,
+        count: Number(count?.n || 0),
+        people: posts
+          .filter((p) => p.user_id !== req.userId)
+          .map((p) => ({ postId: p.id, userId: p.user_id, username: p.username, profilePicture: p.profilePicture })),
+      });
+    } catch (error) {
+      console.error('[MOMENTS] bulles :', error.message);
+      res.status(500).json({ error: 'Moments indisponibles.' });
     }
   });
 
