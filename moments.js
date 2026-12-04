@@ -97,6 +97,25 @@ module.exports = function installMoments(app, db, push) {
             t.unique(['moment_id', 'user_id']);
           });
         }
+        for (const [column, add] of [
+          ['music', (t) => t.jsonb('music').nullable()],
+          ['source', (t) => t.string('source', 16).nullable()],
+          ['mute_video', (t) => t.boolean('mute_video').notNullable().defaultTo(false)],
+        ]) {
+          if (!(await db.schema.hasColumn('moment_posts', column))) {
+            await db.schema.alterTable('moment_posts', add);
+          }
+        }
+        if (!(await db.schema.hasTable('moment_sounds'))) {
+          await db.schema.createTable('moment_sounds', (t) => {
+            t.increments('id').primary();
+            t.integer('user_id').notNullable().index();
+            t.string('title', 120).notNullable();
+            t.text('url').notNullable();
+            t.integer('uses').notNullable().defaultTo(0);
+            t.timestamp('created_at').defaultTo(db.fn.now());
+          });
+        }
         if (!(await db.schema.hasTable('moment_reactions'))) {
           await db.schema.createTable('moment_reactions', (t) => {
             t.increments('id').primary();
@@ -220,6 +239,8 @@ module.exports = function installMoments(app, db, push) {
   router.post('/today/post', requireUser, async (req, res) => {
     const { mediaUrl, mediaKind, caption } = req.body || {};
     if (!isCloudinaryUrl(mediaUrl)) return res.status(400).json({ error: 'Photo invalide.' });
+    const music = cleanMusic(req.body?.music);
+    const source = ['camera', 'gallery', 'share'].includes(req.body?.source) ? req.body.source : 'camera';
     try {
       const moment = await momentFor(today());
       const state = stateOf(moment);
@@ -237,11 +258,17 @@ module.exports = function installMoments(app, db, push) {
           caption: String(caption || '').trim().slice(0, 200) || null,
           late: state === 'late',
           late_minutes: state === 'late' ? lateMinutes : 0,
+          music: music ? JSON.stringify(music) : null,
+          source,
+          mute_video: Boolean(req.body?.muteVideo),
         })
         .onConflict(['moment_id', 'user_id'])
         .ignore()
         .returning('*');
       if (!post) return res.status(409).json({ error: 'Tu as déjà posté ton moment aujourd’hui.' });
+      if (music?.source === 'onvm' && music.id) {
+        db('moment_sounds').where({ id: music.id }).increment('uses', 1).catch(() => undefined);
+      }
       res.status(201).json({ post, streak: await streakOf(req.userId) });
     } catch (error) {
       console.error('[MOMENTS] post :', error.message);
@@ -313,6 +340,9 @@ module.exports = function installMoments(app, db, push) {
           caption: post.caption,
           late: post.late,
           lateMinutes: post.late_minutes,
+          music: post.music || null,
+          source: post.source || 'camera',
+          muteVideo: Boolean(post.mute_video),
           createdAt: post.created_at,
           reactions: byPost.get(post.id) || {},
           myReaction: mineByPost.get(post.id) || null,
@@ -373,6 +403,138 @@ module.exports = function installMoments(app, db, push) {
     } catch (error) {
       console.error('[MOMENTS] profil :', error.message);
       res.status(500).json({ error: 'Indisponible.' });
+    }
+  });
+
+  /* ---------- Musique des moments ----------
+     Extraits de 30 s de Deezer (catalogue officiel) + sons importés par les membres. */
+  function cleanMusic(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const source = raw.source === 'onvm' ? 'onvm' : raw.source === 'deezer' ? 'deezer' : null;
+    if (!source) return null;
+    const text = (v, n) => String(v || '').trim().slice(0, n);
+    const https = (v) => (/^https:\/\//i.test(String(v || '')) ? String(v) : null);
+    return {
+      source,
+      id: Number(raw.id) || null,
+      title: text(raw.title, 120) || 'Son',
+      artist: text(raw.artist, 120),
+      cover: https(raw.cover),
+      preview: source === 'onvm' ? https(raw.preview) : null,
+      start: Math.max(0, Math.min(Number(raw.start) || 0, 600)),
+      duration: Math.max(5, Math.min(Number(raw.duration) || 15, 30)),
+    };
+  }
+
+  const musicCache = new Map();
+  async function deezer(path) {
+    const hit = musicCache.get(path);
+    if (hit && hit.until > Date.now()) return hit.data;
+    const response = await fetch(`https://api.deezer.com${path}`, { headers: { Accept: 'application/json' } });
+    if (!response.ok) throw new Error(`Deezer ${response.status}`);
+    const data = await response.json();
+    if (data?.error) throw new Error(data.error.message || 'Deezer');
+    musicCache.set(path, { data, until: Date.now() + 10 * 60 * 1000 });
+    if (musicCache.size > 300) musicCache.delete(musicCache.keys().next().value);
+    return data;
+  }
+
+  const track = (t) => ({
+    source: 'deezer',
+    id: t.id,
+    title: t.title_short || t.title,
+    artist: t.artist?.name || '',
+    cover: t.album?.cover_medium || t.album?.cover || null,
+    preview: t.preview || null,
+    duration: t.duration,
+  });
+
+  router.get('/music/trending', async (req, res) => {
+    try {
+      // Tendances en Côte d'Ivoire et dans le monde
+      const [world, africa] = await Promise.all([
+        deezer('/chart/0/tracks?limit=30').catch(() => ({ data: [] })),
+        deezer('/search?q=' + encodeURIComponent('afro') + '&order=RANKING&limit=20').catch(() => ({ data: [] })),
+      ]);
+      const seen = new Set();
+      const list = [...(africa.data || []), ...(world.data || [])]
+        .filter((t) => t.preview && !seen.has(t.id) && seen.add(t.id))
+        .slice(0, 40)
+        .map(track);
+      res.json(list);
+    } catch (error) {
+      console.error('[MOMENTS] musique tendances :', error.message);
+      res.status(502).json({ error: 'Musique indisponible pour le moment.' });
+    }
+  });
+
+  router.get('/music/search', async (req, res) => {
+    const q = String(req.query.q || '').trim().slice(0, 80);
+    if (!q) return res.json([]);
+    try {
+      const data = await deezer(`/search?q=${encodeURIComponent(q)}&limit=30`);
+      res.json((data.data || []).filter((t) => t.preview).map(track));
+    } catch (error) {
+      console.error('[MOMENTS] musique recherche :', error.message);
+      res.status(502).json({ error: 'Recherche indisponible.' });
+    }
+  });
+
+  // Lien d'écoute frais (ceux de Deezer expirent)
+  router.get('/music/track/:id', async (req, res) => {
+    try {
+      musicCache.delete(`/track/${Number(req.params.id)}`);
+      const data = await deezer(`/track/${Number(req.params.id)}`);
+      res.json(track(data));
+    } catch (error) {
+      res.status(404).json({ error: 'Titre introuvable.' });
+    }
+  });
+
+  router.get('/music/sounds', async (req, res) => {
+    try {
+      await ensureTables();
+      const rows = await db('moment_sounds')
+        .select('moment_sounds.*', 'users.username')
+        .leftJoin('users', 'users.id', 'moment_sounds.user_id')
+        .orderBy([{ column: 'uses', order: 'desc' }, { column: 'created_at', order: 'desc' }])
+        .limit(50);
+      res.json(
+        rows.map((r) => ({
+          source: 'onvm',
+          id: r.id,
+          title: r.title,
+          artist: r.username ? `Son de @${r.username}` : 'Son ONVM',
+          cover: null,
+          preview: r.url,
+          uses: r.uses,
+        }))
+      );
+    } catch (error) {
+      res.status(500).json({ error: 'Sons indisponibles.' });
+    }
+  });
+
+  router.post('/music/sounds', requireUser, async (req, res) => {
+    const url = String(req.body?.url || '');
+    if (!isCloudinaryUrl(url)) return res.status(400).json({ error: 'Son invalide.' });
+    try {
+      await ensureTables();
+      const title = String(req.body?.title || 'Mon son').replace(/\.[a-z0-9]+$/i, '').trim().slice(0, 120) || 'Mon son';
+      const [row] = await db('moment_sounds').insert({ user_id: req.userId, title, url }).returning('*');
+      const me = await db('users').select('username').where({ id: req.userId }).first();
+      res.status(201).json({
+        source: 'onvm',
+        id: row.id,
+        title: row.title,
+        artist: me?.username ? `Son de @${me.username}` : 'Son ONVM',
+        cover: null,
+        preview: row.url,
+        uses: 0,
+      });
+    } catch (error) {
+      console.error('[MOMENTS] son importé :', error.message);
+      res.status(500).json({ error: 'Import impossible.' });
     }
   });
 
