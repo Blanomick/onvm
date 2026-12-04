@@ -1,0 +1,21 @@
+name: Verifier les mises a jour OTA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Interroger le serveur
+        run: |
+          S=https://onvm-z085.onrender.com
+          echo "--- version en ligne"; curl -s -m 90 "$S/api/ota/latest"; echo
+          for v in builtin 2.5.0 2.5.1; do
+            echo "--- appareil en $v (code 11)"
+            curl -s -m 60 -X POST "$S/api/ota/update" -H 'Content-Type: application/json' \
+              -d "{\"app_id\":\"app.onvm.mobile\",\"platform\":\"android\",\"version_code\":\"11\",\"version_name\":\"$v\",\"version_build\":\"1.2.0\"}"; echo
+          done
+          echo "--- appareil code 10"
+          curl -s -m 60 -X POST "$S/api/ota/update" -H 'Content-Type: application/json' \
+            -d '{"app_id":"app.onvm.mobile","platform":"android","version_code":"10","version_name":"2.5.0"}'; echo
