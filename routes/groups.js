@@ -179,4 +179,122 @@ router.delete('/:groupId/members/:userId', async (req, res) => {
   }
 });
 
+// ----- Lien d'invitation d'un cercle : https://.../c/<code> -----
+const crypto = require('crypto');
+const FRONTEND_URL = (process.env.FRONTEND_URL || 'https://onv.netlify.app').replace(/\/+$/, '');
+
+async function ensureInviteColumn() {
+  if (!(await db.schema.hasColumn('groups', 'invite_code'))) {
+    await db.schema.alterTable('groups', (t) => t.string('invite_code', 32).nullable().unique());
+  }
+}
+
+function newInviteCode() {
+  return crypto.randomBytes(9).toString('base64').replace(/[^a-zA-Z0-9]/g, '').slice(0, 10);
+}
+
+async function inviteFor(group) {
+  let code = group.invite_code;
+  if (!code) {
+    code = newInviteCode();
+    await db('groups').where({ id: group.id }).update({ invite_code: code });
+  }
+  return { code, url: `${FRONTEND_URL}/c/${code}` };
+}
+
+// Aperçu public d'une invitation (visible avant de rejoindre)
+router.get('/join/:code', async (req, res) => {
+  try {
+    await ensureInviteColumn();
+    await ensurePhotoColumn().catch(() => undefined);
+    const group = await db('groups').where({ invite_code: String(req.params.code) }).first();
+    if (!group) return res.status(404).json({ error: 'Ce lien d’invitation n’est plus valable.' });
+    const members = await db('group_members')
+      .join('users', 'group_members.user_id', 'users.id')
+      .where('group_members.group_id', group.id)
+      .select('users.id', 'users.username', 'users.profilePicture')
+      .limit(200);
+    const userId = tokenUser(req);
+    res.json({
+      id: group.id,
+      name: group.name,
+      description: group.description || '',
+      profile_photo: group.profile_photo || null,
+      membersCount: members.length,
+      members: members.slice(0, 6),
+      isMember: Boolean(userId && (members.some((m) => Number(m.id) === userId) || Number(group.created_by) === userId)),
+    });
+  } catch (err) {
+    console.error('[ERREUR] Aperçu invitation :', err.message);
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Rejoindre un cercle avec le lien
+router.post('/join/:code', async (req, res) => {
+  try {
+    const userId = tokenUser(req);
+    if (!userId) return res.status(401).json({ error: 'Connecte-toi pour rejoindre ce cercle.' });
+    await ensureInviteColumn();
+    const group = await db('groups').where({ invite_code: String(req.params.code) }).first();
+    if (!group) return res.status(404).json({ error: 'Ce lien d’invitation n’est plus valable.' });
+    const already = await db('group_members').where({ group_id: group.id, user_id: userId }).first();
+    if (!already && Number(group.created_by) !== userId) {
+      await db('group_members').insert({ group_id: group.id, user_id: userId, role: 'member' });
+      // Message dans le cercle : « X a rejoint le cercle »
+      try {
+        const user = await db('users').where({ id: userId }).select('username').first();
+        const [row] = await db('messages')
+          .insert({
+            group_id: group.id,
+            user_id: userId,
+            type: 'text',
+            content: `👋 ${user?.username || 'Un membre'} a rejoint le cercle avec le lien d’invitation`,
+            created_at: new Date(),
+          })
+          .returning(['id', 'group_id', 'user_id', 'type', 'content', 'created_at']);
+        req.io?.to(`chat:group_${group.id}`).emit('chat:message', { ...row, sender_id: userId, reactions: [] });
+      } catch (e) {
+        console.warn('[cercle] message d’arrivée :', e.message);
+      }
+    }
+    res.json({ ok: true, groupId: group.id, joined: !already });
+  } catch (err) {
+    console.error('[ERREUR] Rejoindre cercle :', err.message);
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Lien d'invitation (tous les membres peuvent le partager)
+router.get('/:groupId/invite', async (req, res) => {
+  try {
+    await ensureInviteColumn();
+    const userId = tokenUser(req);
+    if (!userId) return res.status(401).json({ error: 'Reconnecte-toi.' });
+    const { group, role } = await roleOf(req.params.groupId, userId);
+    if (!group) return res.status(404).json({ error: 'Cercle introuvable' });
+    if (!role) return res.status(403).json({ error: 'Tu ne fais pas partie de ce cercle.' });
+    res.json(await inviteFor(group));
+  } catch (err) {
+    console.error('[ERREUR] Lien d’invitation :', err.message);
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Nouveau lien (l'ancien ne marche plus) : admins seulement
+router.post('/:groupId/invite/reset', async (req, res) => {
+  try {
+    await ensureInviteColumn();
+    const userId = tokenUser(req);
+    if (!userId) return res.status(401).json({ error: 'Reconnecte-toi.' });
+    const { group, role } = await roleOf(req.params.groupId, userId);
+    if (!group) return res.status(404).json({ error: 'Cercle introuvable' });
+    if (role !== 'admin') return res.status(403).json({ error: 'Seuls les admins peuvent changer le lien.' });
+    res.json(await inviteFor({ ...group, invite_code: null }));
+  } catch (err) {
+    console.error('[ERREUR] Nouveau lien :', err.message);
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
 module.exports = router;
