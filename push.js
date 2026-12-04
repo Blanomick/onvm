@@ -169,7 +169,7 @@ async function sendWeb(sub, message) {
       TTL: String(message.ttl || 86400),
       // « high » : livré tout de suite même téléphone en veille
       // (messages et appels). Le reste peut attendre le réveil.
-      Urgency: ['call', 'call-end', 'message'].includes(message.type) ? 'high' : 'normal',
+      Urgency: ['call', 'call-end', 'message', 'moment'].includes(message.type) ? 'high' : 'normal',
       ...(message.tag ? { Topic: String(message.tag).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) } : {}),
     },
     body,

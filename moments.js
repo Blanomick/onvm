@@ -1,0 +1,383 @@
+// backend/moments.js — Le moment du jour ONVM
+//
+// Chaque jour, à une heure surprise (entre 10 h et 20 h, heure d'Abidjan / UTC),
+// tout le monde reçoit le même défi et a 10 minutes pour poster « à l'heure ».
+// On peut encore poster après (marqué « en retard »), et on ne voit les
+// moments des autres qu'après avoir posté le sien.
+const express = require('express');
+const crypto = require('crypto');
+const jwt = require('jsonwebtoken');
+
+const ON_TIME_MINUTES = 10;
+const WINDOW_START_HOUR = 10; // UTC
+const WINDOW_END_HOUR = 20; // UTC
+const REACTIONS = ['wow', 'miam', 'haha', 'top'];
+
+const PROMPTS = [
+  'Ce que tu manges, maintenant',
+  'Ta vue, là, tout de suite',
+  'Avec qui es-tu en ce moment ?',
+  'Tes chaussures du jour',
+  'Le ciel au-dessus de toi',
+  'Ce que tu écoutes ou regardes',
+  'Ton bureau ou ton coin de travail',
+  'Un détail que personne ne remarque',
+  'Ta boisson du moment',
+  'Le dernier truc qui t’a fait sourire',
+  'Ta rue, maintenant',
+  'Ce que tu tiens dans la main',
+  'Ton look du jour',
+  'Un objet que tu adores',
+  'La personne à côté de toi',
+  'Ton trajet du jour',
+  'Ce qui t’occupe en ce moment',
+  'Un selfie sans retouche',
+  'Ta couleur préférée autour de toi',
+  'Ton endroit préféré du quartier',
+  'Ce que tu prépares',
+  'Ton animal ou un animal croisé',
+  'Une photo qui résume ta journée',
+  'Ton écran d’accueil',
+  'Quelque chose de vert',
+  'Ta pause du moment',
+  'Le meilleur plat de ta semaine',
+  'Ce que tu vois par la fenêtre',
+  'Ton geste du jour',
+  'Un sourire, maintenant',
+];
+
+function today(date = new Date()) {
+  return date.toISOString().slice(0, 10);
+}
+
+function seeded(day, salt) {
+  const secret = process.env.JWT_SECRET || 'onvm-moment';
+  return crypto.createHmac('sha256', secret).update(`${day}:${salt}`).digest().readUInt32BE(0);
+}
+
+// Heure surprise du jour : imprévisible mais stable pour la journée
+function plannedStart(day) {
+  const span = (WINDOW_END_HOUR - WINDOW_START_HOUR) * 60;
+  const minutes = WINDOW_START_HOUR * 60 + (seeded(day, 'start') % span);
+  return new Date(`${day}T00:00:00Z`).getTime() + minutes * 60000;
+}
+
+function plannedPrompt(day) {
+  return PROMPTS[seeded(day, 'prompt') % PROMPTS.length];
+}
+
+module.exports = function installMoments(app, db, push) {
+  const router = express.Router();
+  let ready = null;
+
+  function ensureTables() {
+    if (!ready) {
+      ready = (async () => {
+        if (!(await db.schema.hasTable('moments'))) {
+          await db.schema.createTable('moments', (t) => {
+            t.increments('id').primary();
+            t.string('day', 10).notNullable().unique();
+            t.string('prompt', 200).notNullable();
+            t.timestamp('starts_at').notNullable();
+            t.boolean('notified').notNullable().defaultTo(false);
+            t.timestamp('created_at').defaultTo(db.fn.now());
+          });
+        }
+        if (!(await db.schema.hasTable('moment_posts'))) {
+          await db.schema.createTable('moment_posts', (t) => {
+            t.increments('id').primary();
+            t.integer('moment_id').notNullable().index();
+            t.integer('user_id').notNullable().index();
+            t.text('media_url').notNullable();
+            t.string('media_kind', 10).notNullable().defaultTo('image');
+            t.string('caption', 200);
+            t.boolean('late').notNullable().defaultTo(false);
+            t.integer('late_minutes').notNullable().defaultTo(0);
+            t.timestamp('created_at').defaultTo(db.fn.now());
+            t.unique(['moment_id', 'user_id']);
+          });
+        }
+        if (!(await db.schema.hasTable('moment_reactions'))) {
+          await db.schema.createTable('moment_reactions', (t) => {
+            t.increments('id').primary();
+            t.integer('post_id').notNullable().index();
+            t.integer('user_id').notNullable();
+            t.string('kind', 10).notNullable();
+            t.timestamp('created_at').defaultTo(db.fn.now());
+            t.unique(['post_id', 'user_id']);
+          });
+        }
+      })().catch((error) => {
+        ready = null;
+        throw error;
+      });
+    }
+    return ready;
+  }
+
+  async function momentFor(day) {
+    await ensureTables();
+    let moment = await db('moments').where({ day }).first();
+    if (!moment) {
+      await db('moments')
+        .insert({ day, prompt: plannedPrompt(day), starts_at: new Date(plannedStart(day)) })
+        .onConflict('day')
+        .ignore();
+      moment = await db('moments').where({ day }).first();
+    }
+    return moment;
+  }
+
+  function userIdFromToken(req) {
+    const token = String(req.header('Authorization') || '').replace(/^Bearer\s+/i, '');
+    if (!token || !process.env.JWT_SECRET) return null;
+    try {
+      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      return decoded?.id ? Number(decoded.id) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function requireUser(req, res, next) {
+    const id = userIdFromToken(req);
+    if (!id) return res.status(401).json({ error: 'Reconnecte-toi.' });
+    req.userId = id;
+    next();
+  }
+
+  function isCloudinaryUrl(value) {
+    try {
+      const url = new URL(String(value));
+      const cloud = process.env.CLOUDINARY_CLOUD_NAME;
+      return (
+        url.protocol === 'https:' &&
+        url.hostname === 'res.cloudinary.com' &&
+        (!cloud || url.pathname.startsWith(`/${cloud}/`))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  // Série : jours d'affilée avec un moment posté (aujourd'hui ou hier compris)
+  async function streakOf(userId) {
+    const days = await db('moment_posts')
+      .join('moments', 'moments.id', 'moment_posts.moment_id')
+      .where('moment_posts.user_id', userId)
+      .orderBy('moments.day', 'desc')
+      .limit(400)
+      .pluck('moments.day');
+    if (!days.length) return 0;
+    const set = new Set(days);
+    let cursor = new Date();
+    if (!set.has(today(cursor))) cursor = new Date(cursor.getTime() - 86400000);
+    let streak = 0;
+    while (set.has(today(cursor))) {
+      streak += 1;
+      cursor = new Date(cursor.getTime() - 86400000);
+    }
+    return streak;
+  }
+
+  function stateOf(moment, now = Date.now()) {
+    const start = new Date(moment.starts_at).getTime();
+    if (now < start) return 'waiting';
+    if (now < start + ON_TIME_MINUTES * 60000) return 'open';
+    return 'late';
+  }
+
+  // État du moment du jour
+  router.get('/today', requireUser, async (req, res) => {
+    try {
+      const moment = await momentFor(today());
+      const state = stateOf(moment);
+      const start = new Date(moment.starts_at).getTime();
+      const [mine, count, streak] = await Promise.all([
+        db('moment_posts').where({ moment_id: moment.id, user_id: req.userId }).first(),
+        db('moment_posts').where({ moment_id: moment.id }).count('* as n').first(),
+        streakOf(req.userId),
+      ]);
+      res.json({
+        day: moment.day,
+        state,
+        // Le défi et l'heure restent secrets jusqu'au déclenchement
+        prompt: state === 'waiting' ? null : moment.prompt,
+        startsAt: state === 'waiting' ? null : start,
+        onTimeUntil: state === 'waiting' ? null : start + ON_TIME_MINUTES * 60000,
+        posted: Boolean(mine),
+        myPost: mine || null,
+        count: Number(count?.n || 0),
+        streak,
+      });
+    } catch (error) {
+      console.error('[MOMENTS] today :', error.message);
+      res.status(500).json({ error: 'Moment indisponible.' });
+    }
+  });
+
+  // Poster son moment
+  router.post('/today/post', requireUser, async (req, res) => {
+    const { mediaUrl, mediaKind, caption } = req.body || {};
+    if (!isCloudinaryUrl(mediaUrl)) return res.status(400).json({ error: 'Photo invalide.' });
+    try {
+      const moment = await momentFor(today());
+      const state = stateOf(moment);
+      if (state === 'waiting') return res.status(409).json({ error: 'Le moment n’a pas encore commencé.' });
+      const lateMinutes = Math.max(
+        0,
+        Math.round((Date.now() - new Date(moment.starts_at).getTime()) / 60000) - ON_TIME_MINUTES
+      );
+      const [post] = await db('moment_posts')
+        .insert({
+          moment_id: moment.id,
+          user_id: req.userId,
+          media_url: mediaUrl,
+          media_kind: mediaKind === 'video' ? 'video' : 'image',
+          caption: String(caption || '').trim().slice(0, 200) || null,
+          late: state === 'late',
+          late_minutes: state === 'late' ? lateMinutes : 0,
+        })
+        .onConflict(['moment_id', 'user_id'])
+        .ignore()
+        .returning('*');
+      if (!post) return res.status(409).json({ error: 'Tu as déjà posté ton moment aujourd’hui.' });
+      res.status(201).json({ post, streak: await streakOf(req.userId) });
+    } catch (error) {
+      console.error('[MOMENTS] post :', error.message);
+      res.status(500).json({ error: 'Envoi impossible.' });
+    }
+  });
+
+  // Les moments des autres (seulement après avoir posté le sien)
+  //   ?scope=circles (personnes suivies) | nearby (même commune) | world
+  router.get('/today/feed', requireUser, async (req, res) => {
+    const scope = ['circles', 'nearby', 'world'].includes(req.query.scope) ? req.query.scope : 'circles';
+    try {
+      const moment = await momentFor(today());
+      const mine = await db('moment_posts').where({ moment_id: moment.id, user_id: req.userId }).first();
+      if (!mine) {
+        const count = await db('moment_posts').where({ moment_id: moment.id }).count('* as n').first();
+        return res.status(403).json({ locked: true, count: Number(count?.n || 0) });
+      }
+
+      const query = db('moment_posts')
+        .select(
+          'moment_posts.*',
+          'users.username',
+          'users.profilePicture'
+        )
+        .join('users', 'users.id', 'moment_posts.user_id')
+        .where('moment_posts.moment_id', moment.id)
+        .orderBy('moment_posts.created_at', 'asc')
+        .limit(200);
+
+      if (scope === 'circles') {
+        const following = await db('follows').where({ followerId: req.userId }).pluck('followingId');
+        query.whereIn('moment_posts.user_id', [...following.map(Number), req.userId]);
+      } else if (scope === 'nearby') {
+        const me = await db('users').select('commune').where({ id: req.userId }).first().catch(() => null);
+        if (me?.commune) query.where('users.commune', me.commune);
+      }
+
+      const posts = await query;
+      const ids = posts.map((post) => post.id);
+      const [counts, myReactions] = ids.length
+        ? await Promise.all([
+            db('moment_reactions').select('post_id', 'kind').count('* as n').whereIn('post_id', ids).groupBy('post_id', 'kind'),
+            db('moment_reactions').select('post_id', 'kind').whereIn('post_id', ids).where({ user_id: req.userId }),
+          ])
+        : [[], []];
+
+      const byPost = new Map();
+      counts.forEach((row) => {
+        const current = byPost.get(row.post_id) || {};
+        current[row.kind] = Number(row.n);
+        byPost.set(row.post_id, current);
+      });
+      const mineByPost = new Map(myReactions.map((row) => [row.post_id, row.kind]));
+
+      // Le mien en premier
+      posts.sort((a, b) => (a.user_id === req.userId ? -1 : b.user_id === req.userId ? 1 : 0));
+
+      res.json({
+        scope,
+        prompt: moment.prompt,
+        posts: posts.map((post) => ({
+          id: post.id,
+          userId: post.user_id,
+          username: post.username,
+          profilePicture: post.profilePicture,
+          mediaUrl: post.media_url,
+          mediaKind: post.media_kind,
+          caption: post.caption,
+          late: post.late,
+          lateMinutes: post.late_minutes,
+          createdAt: post.created_at,
+          reactions: byPost.get(post.id) || {},
+          myReaction: mineByPost.get(post.id) || null,
+          mine: post.user_id === req.userId,
+        })),
+      });
+    } catch (error) {
+      console.error('[MOMENTS] feed :', error.message);
+      res.status(500).json({ error: 'Moments indisponibles.' });
+    }
+  });
+
+  // Réagir (re-toucher la même réaction l'enlève)
+  router.post('/posts/:id/react', requireUser, async (req, res) => {
+    const postId = Number(req.params.id);
+    const kind = String(req.body?.kind || '');
+    if (!postId || !REACTIONS.includes(kind)) return res.status(400).json({ error: 'Réaction invalide.' });
+    try {
+      await ensureTables();
+      const existing = await db('moment_reactions').where({ post_id: postId, user_id: req.userId }).first();
+      if (existing?.kind === kind) {
+        await db('moment_reactions').where({ id: existing.id }).del();
+        return res.json({ myReaction: null });
+      }
+      if (existing) await db('moment_reactions').where({ id: existing.id }).update({ kind });
+      else await db('moment_reactions').insert({ post_id: postId, user_id: req.userId, kind });
+      res.json({ myReaction: kind });
+    } catch (error) {
+      console.error('[MOMENTS] react :', error.message);
+      res.status(500).json({ error: 'Réaction impossible.' });
+    }
+  });
+
+  app.use('/api/moments', router);
+
+  // Déclenchement : notification à tout le monde à l'heure surprise
+  async function tick() {
+    try {
+      const moment = await momentFor(today());
+      if (moment.notified || stateOf(moment) === 'waiting') return;
+      // Trop tard pour prévenir (serveur endormi longtemps) : on ne spamme pas
+      const tooLate = Date.now() - new Date(moment.starts_at).getTime() > 60 * 60000;
+      const updated = await db('moments').where({ id: moment.id, notified: false }).update({ notified: true });
+      if (!updated || tooLate || !push?.sendToUser) return;
+
+      const users = await db('push_subscriptions').distinct('user_id').pluck('user_id').catch(() => []);
+      console.log(`[MOMENTS] C'est le moment ! « ${moment.prompt} » → ${users.length} personne(s)`);
+      for (const userId of users) {
+        await push
+          .sendToUser(userId, {
+            type: 'moment',
+            title: '⚡ C’est le moment !',
+            body: `${moment.prompt} — tu as 10 minutes.`,
+            url: '/moment',
+            tag: `moment-${moment.day}`,
+            ttl: ON_TIME_MINUTES * 60,
+          })
+          .catch(() => undefined);
+      }
+    } catch (error) {
+      console.warn('[MOMENTS] tick :', error.message);
+    }
+  }
+
+  ensureTables().catch((error) => console.warn('[MOMENTS] Tables :', error.message));
+  setInterval(tick, 30000).unref?.();
+  setTimeout(tick, 5000).unref?.();
+};
