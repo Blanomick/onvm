@@ -28,3 +28,22 @@ jobs:
           curl -s -m 60 -X POST "$S/api/translate" -H 'Content-Type: application/json' -d '{"text":"With my son, we went to the beach","to":"zh"}'; echo
           echo "--- MyMemory direct"
           curl -s -m 30 "https://api.mymemory.translated.net/get?q=With%20my%20son&langpair=en|zh-CN" | head -c 400; echo
+
+  sockets:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tester les sockets (appels + messages)
+        run: |
+          npm init -y >/dev/null && npm i socket.io-client@4.8.1 >/dev/null 2>&1
+          cat > t.js <<'JS'
+          const { io } = require("socket.io-client");
+          const S = "https://onvm-z085.onrender.com";
+          for (const ns of ["/calls", "/"]) for (const tr of [["websocket"], ["polling"]]) {
+            const t0 = Date.now();
+            const s = io(S + ns, { transports: tr, auth: { token: "faux" }, reconnection: false, timeout: 20000, extraHeaders: { Origin: "https://localhost" } });
+            s.on("connect", () => { console.log(ns, tr[0], "CONNECTE", Date.now() - t0, "ms"); s.close(); });
+            s.on("connect_error", (e) => { console.log(ns, tr[0], "erreur:", e.message, Date.now() - t0, "ms"); s.close(); });
+          }
+          setTimeout(() => process.exit(0), 30000);
+          JS
+          node t.js
