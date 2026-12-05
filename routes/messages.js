@@ -440,6 +440,40 @@ async function handleSendMessage(req, res) {
   }
 }
 
+/* ---------- Ouvrir un document (PDF, ZIP…) ----------
+   Cloudinary bloque l'affichage direct des PDF et ZIP sur les comptes
+   gratuits (erreur 401). On passe par un lien de téléchargement signé. */
+router.get('/file', (req, res) => {
+  try {
+    const url = new URL(String(req.query.u || ''));
+    const cloud = process.env.CLOUDINARY_CLOUD_NAME;
+    const match = url.hostname === 'res.cloudinary.com'
+      ? url.pathname.match(new RegExp(`^/${cloud}/(raw|image)/upload/(?:v\\d+/)?(.+)$`))
+      : null;
+    if (!match || !process.env.CLOUDINARY_API_SECRET) return res.redirect(302, url.toString());
+    const resourceType = match[1];
+    let publicId = decodeURIComponent(match[2]);
+    let format = '';
+    if (resourceType === 'image') {
+      const dot = publicId.lastIndexOf('.');
+      if (dot > 0) {
+        format = publicId.slice(dot + 1);
+        publicId = publicId.slice(0, dot);
+      }
+    }
+    const signed = cloudinary.utils.private_download_url(publicId, format, {
+      resource_type: resourceType,
+      type: 'upload',
+      expires_at: Math.round(Date.now() / 1000) + 3600,
+      attachment: req.query.dl === '1',
+    });
+    res.set('Cache-Control', 'no-store');
+    return res.redirect(302, signed);
+  } catch {
+    return res.status(400).send('Lien de fichier invalide.');
+  }
+});
+
 /* ---------- Signature pour envoyer un fichier directement sur Cloudinary ---------- */
 router.get('/upload-signature', (req, res) => {
   if (!process.env.CLOUDINARY_API_SECRET) {

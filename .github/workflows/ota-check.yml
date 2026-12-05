@@ -62,4 +62,5 @@ jobs:
             R=$(curl -s -m 60 -F "file=@$f" -F "api_key=$KEY" -F "timestamp=$TS" -F "folder=onvm_messages" -F "signature=$SG" "https://api.cloudinary.com/v1_1/$CLOUD/raw/upload")
             URL=$(echo "$R" | jq -r .secure_url); echo "--- $f -> $URL"
             curl -s -o /dev/null -D - -m 30 "$URL" | grep -i "^HTTP\|^x-cld-error\|^content-type\|^content-disposition"
+            echo "    via ONVM :"; curl -s -L -o /dev/null -w "%{http_code} %{content_type} %{size_download}o\n" -m 60 "$S/api/messages/file?u=$(jq -rn --arg u "$URL" '$u|@uri')"
           done
