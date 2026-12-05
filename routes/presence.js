@@ -5,7 +5,7 @@ const jwt = require('jsonwebtoken');
 const db = require('../db');
 
 const router = express.Router();
-const ONLINE_MS = 90 * 1000;
+const ONLINE_MS = 60 * 1000;
 
 let ready = null;
 function ensure() {
