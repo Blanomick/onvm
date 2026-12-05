@@ -317,6 +317,51 @@ module.exports = function installMoments(app, db, push) {
     }
   });
 
+  // Ta semaine en moments : les 7 derniers jours (récap du dimanche)
+  router.get('/week', requireUser, async (req, res) => {
+    try {
+      await ensureTables();
+      const days = [];
+      for (let i = 6; i >= 0; i -= 1) days.push(today(new Date(Date.now() - i * 86400000)));
+      const posts = await db('moment_posts')
+        .join('moments', 'moments.id', 'moment_posts.moment_id')
+        .where('moment_posts.user_id', req.userId)
+        .whereIn('moments.day', days)
+        .select('moment_posts.*', 'moments.day', 'moments.prompt')
+        .orderBy('moments.day', 'asc');
+      const reactions = posts.length
+        ? await db('moment_reactions').whereIn('post_id', posts.map((p) => p.id)).select('kind')
+        : [];
+      const tally = {};
+      reactions.forEach((r) => {
+        tally[r.kind] = (tally[r.kind] || 0) + 1;
+      });
+      const top = Object.entries(tally).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+      const withMusic = [...posts].reverse().find((p) => p.music);
+      res.json({
+        from: days[0],
+        to: days[6],
+        total: posts.length,
+        onTime: posts.filter((p) => !p.late).length,
+        reactions: reactions.length,
+        topReaction: top,
+        streak: await streakOf(req.userId),
+        music: withMusic ? withMusic.music : null,
+        moments: posts.map((p) => ({
+          id: p.id,
+          day: p.day,
+          prompt: p.prompt,
+          mediaUrl: p.media_url,
+          mediaKind: p.media_kind,
+          late: Boolean(p.late),
+        })),
+      });
+    } catch (error) {
+      console.error('[MOMENTS] semaine :', error.message);
+      res.status(500).json({ error: 'Récap indisponible.' });
+    }
+  });
+
   // Les moments des autres (seulement après avoir posté le sien)
   //   ?scope=circles (personnes suivies) | nearby (même commune) | world
   router.get('/today/feed', requireUser, async (req, res) => {

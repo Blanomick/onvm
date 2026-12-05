@@ -91,6 +91,7 @@ async function visibleTo(viewer, stories) {
     ? new Set((await db('group_members').where({ user_id: viewer }).pluck('group_id')).map(Number))
     : new Set();
   return stories.filter((s) => {
+    if (s.audience === 'archived') return false;
     if (Number(s.userId) === Number(viewer)) return true;
     if (!s.audience || s.audience === 'followers') return true;
     if (s.audience === 'close') return close.has(Number(s.userId));
@@ -157,6 +158,13 @@ router.delete('/:storyId', async (req, res) => {
     await db('story_views').where({ story_id: story.id }).del().catch(() => undefined);
     await db('story_comments').where({ story_id: story.id }).del().catch(() => undefined);
     await db('story_likes').where({ storyId: story.id }).del().catch(() => undefined);
+    // Une story gardée « À la une » reste sur le profil : on la retire seulement des 24 h
+    const kept = await db('story_highlight_items').where({ story_id: story.id }).first().catch(() => null);
+    if (kept && req.query.everywhere !== '1') {
+      await db('stories').where({ id: story.id }).update({ audience: 'archived' });
+      return res.json({ ok: true, archived: true });
+    }
+    await db('story_highlight_items').where({ story_id: story.id }).del().catch(() => undefined);
     await db('stories').where({ id: story.id }).del();
     res.json({ ok: true });
   } catch (err) {

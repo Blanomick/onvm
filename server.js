@@ -234,6 +234,7 @@ app.use((req, res, next) => {
 // Routes principales
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/publications', require('./routes/publications'));
+app.use('/api/stories', require('./routes/storyPlus'));
 app.use('/api/stories', require('./routes/stories'));
 app.use('/api/upload', require('./routes/uploads'));
 app.use('/api/users', require('./routes/users'));
