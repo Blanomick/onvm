@@ -45,6 +45,17 @@ function ensure() {
           t.timestamp('created_at').defaultTo(db.fn.now());
         });
       }
+      // Emoji collé sur la story (position en %) et réponse vocale
+      for (const [column, build] of [
+        ['x', (t) => t.float('x').nullable()],
+        ['y', (t) => t.float('y').nullable()],
+        ['voice_url', (t) => t.text('voice_url').nullable()],
+        ['duration', (t) => t.integer('duration').nullable()],
+      ]) {
+        if (!(await db.schema.hasColumn('story_reactions', column))) {
+          await db.schema.alterTable('story_reactions', build);
+        }
+      }
       if (!(await db.schema.hasTable('story_answers'))) {
         await db.schema.createTable('story_answers', (t) => {
           t.increments('id').primary();
@@ -121,8 +132,19 @@ router.post('/:storyId/react', requireUser, async (req, res) => {
   try {
     const emoji = req.body?.emoji ? String(req.body.emoji).slice(0, 16) : null;
     const reply = req.body?.reply ? String(req.body.reply).trim().slice(0, 500) : null;
-    if (!emoji && !reply) return res.status(400).json({ error: 'Rien à envoyer.' });
-    await db('story_reactions').insert({ story_id: Number(req.params.storyId), user_id: req.userId, emoji, reply });
+    const voiceUrl = /^https:\/\//.test(String(req.body?.voice_url || '')) ? String(req.body.voice_url).slice(0, 600) : null;
+    if (!emoji && !reply && !voiceUrl) return res.status(400).json({ error: 'Rien à envoyer.' });
+    const pos = (v) => (Number.isFinite(Number(v)) ? Math.min(100, Math.max(0, Number(v))) : null);
+    await db('story_reactions').insert({
+      story_id: Number(req.params.storyId),
+      user_id: req.userId,
+      emoji,
+      reply,
+      x: emoji ? pos(req.body?.x) : null,
+      y: emoji ? pos(req.body?.y) : null,
+      voice_url: voiceUrl,
+      duration: voiceUrl ? Math.min(600, Math.max(0, Math.round(Number(req.body?.duration) || 0))) : null,
+    });
     res.status(201).json({ ok: true });
   } catch (error) {
     console.error('[STORIES+] réaction :', error.message);
@@ -163,13 +185,35 @@ router.get('/:storyId/insights', requireUser, async (req, res) => {
         reply: byUser.get(v.id)?.replies[0] || null,
       }))
       .sort((a, b) => new Date(b.at) - new Date(a.at));
+    const names = new Map();
+    const ids = [...new Set(reactions.map((r) => r.user_id))];
+    if (ids.length) {
+      (await db('users').whereIn('id', ids).select('id', 'username', 'profilePicture')).forEach((u) => names.set(u.id, u));
+    }
+    const stuck = reactions
+      .filter((r) => r.emoji && r.x != null && r.y != null)
+      .map((r) => ({ id: r.id, emoji: r.emoji, x: r.x, y: r.y, username: names.get(r.user_id)?.username || '' }));
+    const voices = reactions
+      .filter((r) => r.voice_url)
+      .map((r) => ({
+        id: r.id,
+        url: r.voice_url,
+        duration: r.duration || 0,
+        at: r.created_at,
+        username: names.get(r.user_id)?.username || '',
+        profilePicture: names.get(r.user_id)?.profilePicture || null,
+      }));
     res.json({
       counts: {
         views: views.length,
         reactions: reactions.filter((r) => r.emoji).length,
         replies: reactions.filter((r) => r.reply).length,
+        stuck: stuck.length,
+        voices: voices.length,
       },
       people,
+      stuck,
+      voices,
     });
   } catch (error) {
     console.error('[STORIES+] insights :', error.message);
