@@ -309,12 +309,112 @@ function isVideoMedia(m) {
 
 // Fil vidéo façon TikTok / Reels : publications contenant une vidéo
 // GET /api/publications/videos?userId=..&before=<id>&limit=8
+// Vidéos gardées et vidéos masquées (« Pas intéressé », « Ne plus voir »)
+let videoExtrasReady = null;
+function ensureVideoExtras() {
+  if (!videoExtrasReady) {
+    videoExtrasReady = (async () => {
+      if (!(await db.schema.hasTable('video_saves'))) {
+        await db.schema.createTable('video_saves', (t) => {
+          t.integer('user_id').notNullable();
+          t.integer('publication_id').notNullable();
+          t.timestamp('created_at').defaultTo(db.fn.now());
+          t.primary(['user_id', 'publication_id']);
+        });
+      }
+      if (!(await db.schema.hasTable('video_hidden'))) {
+        await db.schema.createTable('video_hidden', (t) => {
+          t.increments('id');
+          t.integer('user_id').notNullable().index();
+          t.integer('publication_id').nullable();
+          t.integer('author_id').nullable();
+          t.timestamp('created_at').defaultTo(db.fn.now());
+        });
+      }
+    })().catch((error) => {
+      videoExtrasReady = null;
+      throw error;
+    });
+  }
+  return videoExtrasReady;
+}
+
+router.post('/videos/hide', async (req, res) => {
+  const userId = Number(req.body?.userId) || null;
+  const publicationId = Number(req.body?.publicationId) || null;
+  const authorId = Number(req.body?.authorId) || null;
+  if (!userId || (!publicationId && !authorId)) return res.status(400).json({ message: 'Données manquantes.' });
+  try {
+    await ensureVideoExtras();
+    await db('video_hidden').insert({ user_id: userId, publication_id: authorId ? null : publicationId, author_id: authorId });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[ERREUR] Masquer vidéo :', err.message);
+    res.status(500).json({ message: 'Action impossible.' });
+  }
+});
+
+router.post('/:publicationId/save', async (req, res) => {
+  const userId = Number(req.body?.userId) || null;
+  const publicationId = Number(req.params.publicationId) || null;
+  if (!userId || !publicationId) return res.status(400).json({ message: 'Données manquantes.' });
+  try {
+    await ensureVideoExtras();
+    await db('video_saves').insert({ user_id: userId, publication_id: publicationId }).onConflict(['user_id', 'publication_id']).ignore();
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[ERREUR] Garder vidéo :', err.message);
+    res.status(500).json({ message: 'Action impossible.' });
+  }
+});
+
+router.delete('/:publicationId/save', async (req, res) => {
+  const userId = Number(req.body?.userId || req.query.userId) || null;
+  const publicationId = Number(req.params.publicationId) || null;
+  if (!userId || !publicationId) return res.status(400).json({ message: 'Données manquantes.' });
+  try {
+    await ensureVideoExtras();
+    await db('video_saves').where({ user_id: userId, publication_id: publicationId }).del();
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ message: 'Action impossible.' });
+  }
+});
+
 router.get('/videos', async (req, res) => {
   const userId = Number(req.query.userId) || null;
   const before = Number(req.query.before) || null;
   const limit = Math.min(Math.max(Number(req.query.limit) || 8, 1), 20);
+  const tab = ['following', 'around'].includes(req.query.tab) ? req.query.tab : 'foryou';
 
   try {
+    await ensureVideoExtras().catch(() => undefined);
+    // Filtres selon l'onglet et ce que la personne a masqué
+    let followingIds = null;
+    let myCommune = null;
+    let hiddenPosts = new Set();
+    let hiddenAuthors = new Set();
+    if (userId) {
+      if (tab === 'following') {
+        followingIds = (await db('follows').where({ followerId: userId }).select('followingId')).map((r) => r.followingId);
+      }
+      if (tab === 'around') {
+        const me = await db('users').where({ id: userId }).first('commune').catch(() => null);
+        myCommune = me?.commune || null;
+      }
+      const hidden = await db('video_hidden').where({ user_id: userId }).select('publication_id', 'author_id').catch(() => []);
+      hidden.forEach((h) => {
+        if (h.publication_id) hiddenPosts.add(h.publication_id);
+        if (h.author_id) hiddenAuthors.add(h.author_id);
+      });
+    }
+    if (tab === 'following' && (!followingIds || !followingIds.length)) {
+      return res.json({ items: [], nextCursor: null, tab, empty: 'following' });
+    }
+    if (tab === 'around' && !myCommune) {
+      return res.json({ items: [], nextCursor: null, tab, empty: 'commune' });
+    }
+
     const collected = [];
     let cursor = before;
     let scanned = 0;
@@ -331,13 +431,16 @@ router.get('/videos', async (req, res) => {
           'publications.mediatype',
           'publications.created_at',
           'users.username',
-          'users.profilePicture'
+          'users.profilePicture',
+          'users.commune'
         )
         .leftJoin('users', 'publications.userId', 'users.id')
         .whereNotNull('publications.media')
         .orderBy('publications.id', 'desc')
         .limit(50);
       if (cursor) q.where('publications.id', '<', cursor);
+      if (followingIds) q.whereIn('publications.userId', followingIds);
+      if (myCommune) q.where('users.commune', myCommune);
 
       const rows = await q;
       if (!rows.length) { exhausted = true; break; }
@@ -345,6 +448,7 @@ router.get('/videos', async (req, res) => {
       cursor = rows[rows.length - 1].id;
 
       for (const row of rows) {
+        if (hiddenPosts.has(row.id) || hiddenAuthors.has(row.userId)) continue;
         const media = parseMedia(row);
         const video = media.find(isVideoMedia);
         if (!video) continue;
@@ -358,6 +462,8 @@ router.get('/videos', async (req, res) => {
     let likeCounts = {};
     let commentCounts = {};
     let liked = new Set();
+    let saved = new Set();
+    let following = new Set();
 
     if (ids.length) {
       const likes = await db('likes')
@@ -380,6 +486,11 @@ router.get('/videos', async (req, res) => {
           .where({ userId })
           .whereIn('publicationId', ids);
         liked = new Set(mine.map((r) => r.publicationId));
+        const saves = await db('video_saves').where({ user_id: userId }).whereIn('publication_id', ids).select('publication_id').catch(() => []);
+        saved = new Set(saves.map((r) => r.publication_id));
+        const authors = [...new Set(collected.map((p) => p.userId))];
+        const follows = await db('follows').where({ followerId: userId }).whereIn('followingId', authors).select('followingId').catch(() => []);
+        following = new Set(follows.map((r) => r.followingId));
       }
     }
 
@@ -395,12 +506,17 @@ router.get('/videos', async (req, res) => {
       likeCount: likeCounts[p.id] || 0,
       commentCount: commentCounts[p.id] || 0,
       userHasLiked: liked.has(p.id),
+      savedByMe: saved.has(p.id),
+      isFollowing: following.has(p.userId),
+      commune: p.commune || null,
     }));
 
     const last = collected[collected.length - 1];
     res.json({
       items,
       nextCursor: !exhausted && last ? last.id : null,
+      tab,
+      commune: myCommune,
     });
   } catch (err) {
     console.error('[ERREUR] Fil vidéo :', err);
