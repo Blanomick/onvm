@@ -47,3 +47,19 @@ jobs:
           setTimeout(() => process.exit(0), 30000);
           JS
           node t.js
+
+  documents:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tester l'envoi et l'ouverture d'un document
+        run: |
+          S=https://onvm-z085.onrender.com
+          SIG=$(curl -s -m 90 "$S/api/messages/upload-signature")
+          CLOUD=$(echo "$SIG" | jq -r .cloudName); KEY=$(echo "$SIG" | jq -r .apiKey); TS=$(echo "$SIG" | jq -r .timestamp); SG=$(echo "$SIG" | jq -r .signature)
+          printf '%%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%%%EOF\n' > test.pdf
+          echo "hello" > test.txt
+          for f in test.pdf test.txt; do
+            R=$(curl -s -m 60 -F "file=@$f" -F "api_key=$KEY" -F "timestamp=$TS" -F "folder=onvm_messages" -F "signature=$SG" "https://api.cloudinary.com/v1_1/$CLOUD/raw/upload")
+            URL=$(echo "$R" | jq -r .secure_url); echo "--- $f -> $URL"
+            curl -s -o /dev/null -D - -m 30 "$URL" | grep -i "^HTTP\|^x-cld-error\|^content-type\|^content-disposition"
+          done
