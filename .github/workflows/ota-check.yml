@@ -16,6 +16,9 @@ jobs:
             curl -s -m 60 -X POST "$S/api/ota/update" -H 'Content-Type: application/json' \
               -d "{\"app_id\":\"app.onvm.mobile\",\"platform\":\"android\",\"version_code\":\"11\",\"version_name\":\"$v\",\"version_build\":\"1.2.0\"}"; echo
           done
+          echo "--- traduction"
+          curl -s -m 90 -X POST "$S/api/translate" -H 'Content-Type: application/json' -d '{"text":"With my son, we went to the beach","to":"zh"}'; echo
+          curl -s -m 60 "https://api.mymemory.translated.net/get?q=With%20my%20son&langpair=en|zh-CN"; echo
           echo "--- appareil code 10"
           curl -s -m 60 -X POST "$S/api/ota/update" -H 'Content-Type: application/json' \
             -d '{"app_id":"app.onvm.mobile","platform":"android","version_code":"10","version_name":"2.5.0"}'; echo
