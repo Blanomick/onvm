@@ -103,6 +103,17 @@ async function mymemoryLong(text, target, source) {
   return { text: out.join(' '), source };
 }
 
+// Secours sans clé : le service public de Google Traduction (détection automatique)
+async function googleFree(text, target) {
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(target)}&dt=t&q=${encodeURIComponent(text)}`;
+  const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+  if (!r.ok) throw new Error(`Google ${r.status}`);
+  const data = await r.json();
+  const out = (data?.[0] || []).map((part) => part?.[0] || '').join('');
+  if (!out) throw new Error('Google vide');
+  return { text: out, source: data?.[2] || null };
+}
+
 const usage = new Map();
 
 router.post('/', async (req, res) => {
@@ -129,10 +140,23 @@ router.post('/', async (req, res) => {
     const cached = await db('translations').where({ hash, target }).first().catch(() => null);
     if (cached) return res.json({ text: cached.text, source: cached.source, cached: true });
 
-    let result;
-    if (process.env.DEEPL_API_KEY) result = await deepl(text, target);
-    else if (process.env.GOOGLE_TRANSLATE_KEY) result = await google(text, target);
-    else result = await mymemoryLong(text, target, guess || 'en');
+    // On essaie chaque service jusqu'à ce qu'un réponde
+    const providers = [];
+    if (process.env.DEEPL_API_KEY) providers.push(() => deepl(text, target));
+    if (process.env.GOOGLE_TRANSLATE_KEY) providers.push(() => google(text, target));
+    providers.push(() => mymemoryLong(text, target, guess || 'en'));
+    providers.push(() => googleFree(text, target));
+    let result = null;
+    const errors = [];
+    for (const provider of providers) {
+      try {
+        result = await provider();
+        if (result?.text) break;
+      } catch (error) {
+        errors.push(error.message);
+      }
+    }
+    if (!result?.text) throw new Error(errors.join(' | ') || 'aucun service');
 
     if (result.source && result.source.slice(0, 2) === short) return res.json({ text, source: short, same: true });
     await db('translations')
@@ -143,7 +167,7 @@ router.post('/', async (req, res) => {
     return res.json({ text: result.text, source: result.source || guess });
   } catch (error) {
     console.error('[TRADUCTION]', error.message);
-    return res.status(502).json({ error: 'Traduction indisponible pour le moment.' });
+    return res.status(502).json({ error: 'Traduction indisponible pour le moment.', detail: String(error.message).slice(0, 300) });
   }
 });
 
