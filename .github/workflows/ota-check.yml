@@ -10,6 +10,7 @@ jobs:
       - name: Interroger le serveur
         run: |
           S=https://onvm-z085.onrender.com
+          echo "--- push (fcm doit etre true)"; curl -s -m 90 "$S/api/push/config" | sed 's/"vapidPublicKey":"[^"]*"/"vapidPublicKey":"..."/'; echo
           echo "--- relais appels"; curl -s -m 90 "$S/api/calls/relay-status"; echo
           echo "--- version en ligne"; curl -s -m 90 "$S/api/ota/latest"; echo
           for v in builtin 2.5.0 2.5.1; do
