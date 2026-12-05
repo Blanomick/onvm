@@ -194,6 +194,26 @@ const io = new Server(server, {
 const push = require("./push");
 const callsApi = require("./calls")(io, db, push);
 require("./lives")(io, db, callsApi.iceServers);
+
+// État du relais des appels (sans rien révéler de secret) : sert à vérifier
+// que les appels internationaux passeront.
+app.get('/api/calls/relay-status', async (req, res) => {
+  try {
+    const servers = await callsApi.iceServers(0);
+    const urls = servers.flatMap((s) => (Array.isArray(s.urls) ? s.urls : [s.urls])).filter(Boolean);
+    const turn = urls.filter((u) => /^turns?:/.test(u));
+    res.json({
+      relay: turn.length ? (process.env.CLOUDFLARE_TURN_KEY_ID ? 'cloudflare' : 'turn') : 'aucun',
+      ok: turn.length > 0,
+      udp: turn.some((u) => /^turn:/.test(u) && !/transport=tcp/.test(u)),
+      tcp: turn.some((u) => /^turn:/.test(u) && /transport=tcp/.test(u)),
+      tls: turn.some((u) => /^turns:/.test(u)),
+      cloudflareKeys: Boolean(process.env.CLOUDFLARE_TURN_KEY_ID && process.env.CLOUDFLARE_TURN_API_TOKEN),
+    });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
 require("./moments")(app, db, push);
 const installMessaging = require("./messaging");
 
