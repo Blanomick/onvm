@@ -242,7 +242,8 @@ router.post('/:storyId/answer', requireUser, async (req, res) => {
       return res.status(400).json({ error: 'Sticker introuvable.' });
     }
     let value = String(req.body?.value ?? '').trim();
-    if (overlay.kind === 'poll' && !['0', '1'].includes(value)) return res.status(400).json({ error: 'Choix invalide.' });
+    const pollCount = Array.isArray(overlay.options) && overlay.options.length ? Math.min(overlay.options.length, 10) : 2;
+    if (overlay.kind === 'poll' && !(/^\d+$/.test(value) && Number(value) < pollCount)) return res.status(400).json({ error: 'Choix invalide.' });
     if (overlay.kind === 'slider') value = String(Math.max(0, Math.min(100, Math.round(Number(value) || 0))));
     if (overlay.kind === 'question') value = value.slice(0, 300);
     if (!value) return res.status(400).json({ error: 'Réponse vide.' });
@@ -269,7 +270,7 @@ async function results(story, viewer) {
     if (!['question', 'poll', 'slider'].includes(overlay.kind)) continue;
     const mine = rows.filter((r) => r.overlay_id === overlay.id);
     const entry = { kind: overlay.kind, total: mine.length, mine: mine.find((r) => Number(r.user_id) === Number(viewer))?.value ?? null };
-    if (overlay.kind === 'poll') entry.counts = [0, 1].map((i) => mine.filter((r) => r.value === String(i)).length);
+    if (overlay.kind === 'poll') entry.counts = (Array.isArray(overlay.options) && overlay.options.length ? overlay.options : [0, 1]).map((_, i) => mine.filter((r) => r.value === String(i)).length);
     if (overlay.kind === 'slider') entry.average = mine.length ? Math.round(mine.reduce((s, r) => s + Number(r.value), 0) / mine.length) : null;
     if (owner) {
       entry.answers = mine.slice(0, 200).map((r) => ({ userId: r.user_id, username: r.username, profilePicture: r.profilePicture, value: r.value, at: r.created_at }));
