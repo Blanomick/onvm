@@ -31,6 +31,11 @@ async function ensureTables() {
     });
   }
 
+  if (await db.schema.hasTable('push_subscriptions')) {
+    if (!(await db.schema.hasColumn('push_subscriptions', 'native_calls'))) {
+      await db.schema.alterTable('push_subscriptions', (t) => t.boolean('native_calls').defaultTo(false));
+    }
+  }
   if (!(await db.schema.hasTable('push_subscriptions'))) {
     await db.schema.createTable('push_subscriptions', (t) => {
       t.increments('id').primary();
@@ -246,6 +251,31 @@ async function sendFcm(sub, message) {
   const data = Object.fromEntries(
     Object.entries(message).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)])
   );
+
+  // Appli Android 1.2.2+ : message « données » seul ; le téléphone fait
+  // sonner l'appel en continu avec la sonnerie de l'utilisateur.
+  if (sub.native_calls && (isCall || message.type === 'call-end')) {
+    const nativeData = { ...data };
+    if (isCall) {
+      const base = (process.env.PUBLIC_API_URL || process.env.RENDER_EXTERNAL_URL || 'https://onvm-z085.onrender.com').replace(/\/+$/, '');
+      nativeData.declineApi = `${base}/api/push/call-decline`;
+    }
+    const nativePayload = {
+      message: {
+        token: sub.endpoint,
+        data: nativeData,
+        android: { priority: 'high', ttl: `${message.ttl || 60}s` },
+      },
+    };
+    const res = await fetch(`https://fcm.googleapis.com/v1/projects/${firebase.project_id}/messages:send`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${await firebaseAccessToken()}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(nativePayload),
+    });
+    if (res.status === 404 || res.status === 410) return 'gone';
+    if (!res.ok) throw new Error(`FCM ${res.status}`);
+    return 'sent';
+  }
 
   const payload = {
     message: {
@@ -491,9 +521,9 @@ function createRouter(callsApi) {
     }
 
     await db('push_subscriptions')
-      .insert({ user_id: userId, kind: 'fcm', endpoint: token, updated_at: db.fn.now() })
+      .insert({ user_id: userId, kind: 'fcm', endpoint: token, native_calls: req.body?.nativeCalls === true, updated_at: db.fn.now() })
       .onConflict('endpoint')
-      .merge({ user_id: userId, updated_at: db.fn.now() });
+      .merge({ user_id: userId, native_calls: req.body?.nativeCalls === true, updated_at: db.fn.now() });
 
     res.json({ ok: true, fcm: Boolean(firebase) });
   });
