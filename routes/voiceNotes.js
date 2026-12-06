@@ -184,6 +184,26 @@ playUrl = cloudName
  }
 
  let inserted;
+ // Vocal en réponse à une story : la miniature s'affiche au-dessus
+ let storyMeta = null;
+ try {
+   const raw = typeof req.body.metadata === "string" ? JSON.parse(req.body.metadata) : req.body.metadata;
+   if (raw && raw.kind === "story" && Number(raw.storyId)) {
+     storyMeta = {
+       kind: "story",
+       action: "voice",
+       storyId: Number(raw.storyId),
+       media: /^https:\/\/res\.cloudinary\.com\//.test(String(raw.media || "")) ? String(raw.media).slice(0, 600) : null,
+       mediaType: ["image", "video", "text", "audio"].includes(raw.mediaType) ? raw.mediaType : null,
+       background: raw.background ? String(raw.background).slice(0, 40) : null,
+       text: raw.text ? String(raw.text).slice(0, 140) : null,
+       storyAt: raw.storyAt ? String(raw.storyAt).slice(0, 40) : null,
+       owner: raw.owner ? String(raw.owner).slice(0, 60) : null,
+     };
+   }
+ } catch {
+   storyMeta = null;
+ }
  try {
    inserted = await db("messages")
      .insert({
@@ -196,8 +216,9 @@ playUrl = cloudName
        voice_url: playUrl,
        duration: duration,
        created_at: new Date(),
+       ...(storyMeta ? { metadata: JSON.stringify(storyMeta) } : {}),
      })
-     .returning(["id", "conversation_id", "group_id", "user_id", "type", "voice_url", "duration", "created_at"]);
+     .returning(["id", "conversation_id", "group_id", "user_id", "type", "voice_url", "duration", "created_at", "metadata"]);
  } catch (e) {
    console.error("[voice-notes] INSERT messages a échoué:", e.message);
    return res.status(500).json({ error: "Échec de l'enregistrement du message vocal" });

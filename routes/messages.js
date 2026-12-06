@@ -257,7 +257,7 @@ function actorId(req) {
 }
 
 // Prévient les membres d'un cercle (notification même appli fermée)
-async function notifyGroup(groupId, senderId, message) {
+async function notifyGroup(groupId, senderId, message, mentioned = []) {
   if (!push?.sendToUser) return;
   try {
     const [group, sender, members] = await Promise.all([
@@ -268,10 +268,13 @@ async function notifyGroup(groupId, senderId, message) {
     const body = `${sender?.username || 'Quelqu’un'} : ${previewText(message)}`.slice(0, 160);
     for (const { user_id: memberId } of members) {
       if (Number(memberId) === Number(senderId)) continue;
+      const tagged = mentioned.includes(Number(memberId));
       push.sendToUser(memberId, {
         type: 'message',
-        title: group?.name || 'Cercle',
-        body,
+        title: tagged
+          ? `${sender?.username || 'Quelqu’un'} t’a mentionné dans ${group?.name || 'le groupe'}`
+          : group?.name || 'Cercle',
+        body: tagged ? previewText(message).slice(0, 160) : body,
         url: `/chat/group/${groupId}`,
         tag: `chat-group-${groupId}`,
         icon: /^https:/.test(sender?.profilePicture || '') ? sender.profilePicture : undefined,
@@ -293,6 +296,45 @@ function previewText(m) {
   if (m.media_type === 'audio') return '🎵 Audio';
   if (m.media) return `📎 ${m.file_name || 'Fichier'}`;
   return 'Nouveau message';
+}
+
+function storyMetadata(value) {
+  const raw = parseJson(value);
+  if (!raw || raw.kind !== 'story') return null;
+  const storyId = Number(raw.storyId);
+  if (!storyId) return null;
+  const num = (v) => (Number.isFinite(Number(v)) ? Math.min(100, Math.max(0, Number(v))) : null);
+  const media = /^https:\/\/res\.cloudinary\.com\//.test(String(raw.media || '')) ? String(raw.media).slice(0, 600) : null;
+  return {
+    kind: 'story',
+    action: ['reaction', 'reply', 'voice'].includes(raw.action) ? raw.action : 'reaction',
+    storyId,
+    emoji: raw.emoji ? String(raw.emoji).slice(0, 16) : null,
+    x: num(raw.x),
+    y: num(raw.y),
+    media,
+    mediaType: ['image', 'video', 'text', 'audio'].includes(raw.mediaType) ? raw.mediaType : null,
+    background: raw.background ? String(raw.background).slice(0, 40) : null,
+    text: raw.text ? String(raw.text).slice(0, 140) : null,
+    storyAt: raw.storyAt ? String(raw.storyAt).slice(0, 40) : null,
+    owner: raw.owner ? String(raw.owner).slice(0, 60) : null,
+  };
+}
+
+// Mentions dans un groupe : @pseudo ou @tous
+async function groupMentions(groupId, senderId, content) {
+  if (!groupId || !content || !content.includes('@')) return null;
+  const members = await db('group_members')
+    .join('users', 'group_members.user_id', 'users.id')
+    .where('group_members.group_id', groupId)
+    .select('users.id', 'users.username');
+  const lower = content.toLowerCase();
+  const all = /(^|\s)@(tous|everyone|all)\b/i.test(content);
+  const ids = members
+    .filter((m) => Number(m.id) !== Number(senderId))
+    .filter((m) => all || (m.username && new RegExp(`(^|[^\\w])@${m.username.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w])`).test(lower)))
+    .map((m) => Number(m.id));
+  return ids.length || all ? { all, ids } : null;
 }
 
 function parseJson(value) {
@@ -356,6 +398,9 @@ async function handleSendMessage(req, res) {
       if (!content && !media) {
         return res.status(400).json({ error: 'Message vide.' });
       }
+      // Réaction ou réponse à une story : carte avec la miniature
+      const storyMeta = storyMetadata(req.body.metadata);
+      if (storyMeta) metadata = storyMeta;
     } else if (type === 'voice') {
       if (!voice_url) return res.status(400).json({ error: 'voice_url requis pour un message vocal.' });
     } else if (type === 'poll') {
@@ -379,6 +424,9 @@ async function handleSendMessage(req, res) {
     } else {
       return res.status(400).json({ error: 'Type de message inconnu.' });
     }
+
+    const mentions = type === 'text' ? await groupMentions(groupId, user_id, content).catch(() => null) : null;
+    if (mentions) metadata = { ...(metadata || {}), mentions: mentions.ids, mentionAll: mentions.all };
 
     const [inserted] = await db('messages')
       .insert({
@@ -421,7 +469,7 @@ async function handleSendMessage(req, res) {
             .ignore();
         }
       } else {
-        notifyGroup(groupId, user_id, message);
+        notifyGroup(groupId, user_id, message, mentions?.ids || []);
       }
     } catch (e) {
       console.warn('[notifications] message non critique:', e.message);

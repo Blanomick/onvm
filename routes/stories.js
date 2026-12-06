@@ -51,6 +51,10 @@ function ensureStoryExtras() {
         ['music', (t) => t.jsonb('music').nullable()],
         ['audience', (t) => t.string('audience', 12).notNullable().defaultTo('followers')],
         ['circle_id', (t) => t.integer('circle_id').nullable()],
+        // Story partagée depuis un groupe : « publié par ablygroupe & Yvan »
+        ['source_group_id', (t) => t.integer('source_group_id').nullable()],
+        ['source_group_name', (t) => t.string('source_group_name', 120).nullable()],
+        ['source_group_photo', (t) => t.text('source_group_photo').nullable()],
       ]) {
         if (!(await db.schema.hasColumn('stories', column))) await db.schema.alterTable('stories', add);
       }
@@ -209,6 +213,35 @@ router.get('/', async (req, res) => {
 
 
 // ✅ POST une nouvelle story
+// Carte d'une story citée dans une discussion : encore visible ? gardée « À la une » ?
+router.get('/:storyId/card', async (req, res) => {
+  const id = Number(req.params.storyId);
+  if (!id) return res.status(400).json({ error: 'Story invalide.' });
+  try {
+    await ensureStoryExtras().catch(() => undefined);
+    const story = await db('stories')
+      .leftJoin('users', 'stories.userId', 'users.id')
+      .select('stories.*', 'users.username', 'users.profilePicture')
+      .where('stories.id', id)
+      .first();
+    if (!story) return res.json({ exists: false });
+    let highlighted = false;
+    try {
+      if (await db.schema.hasTable('story_highlight_items')) {
+        highlighted = Boolean(await db('story_highlight_items').where({ story_id: id }).first());
+      }
+    } catch {
+      highlighted = false;
+    }
+    const expired = Date.now() - new Date(story.created_at).getTime() > 24 * 60 * 60 * 1000;
+    const visible = !expired || highlighted;
+    res.json({ exists: true, expired, highlighted, story: visible ? story : null });
+  } catch (error) {
+    console.error('[STORIES] Carte :', error.message);
+    res.status(500).json({ error: 'Story indisponible.' });
+  }
+});
+
 router.post('/', uploadStory, async (req, res) => {
   console.log('[STORIES POST] content-type=', req.headers['content-type']);
   console.log('[STORIES POST] body keys=', Object.keys(req.body));
@@ -265,6 +298,16 @@ if (overlays) insertData.overlays = overlays;
 const music = cleanJson(req.body.music, 4000);
 if (music) insertData.music = music;
 if (['followers', 'close', 'circle'].includes(req.body.audience)) insertData.audience = req.body.audience;
+const sourceGroupId = Number(req.body.sourceGroupId) || null;
+if (sourceGroupId) {
+  const member = await db('group_members').where({ group_id: sourceGroupId, user_id: Number(userId) }).first();
+  if (!member) return res.status(403).json({ error: 'Tu ne fais pas partie de ce groupe.' });
+  const group = await db('groups').where({ id: sourceGroupId }).first();
+  if (!group) return res.status(404).json({ error: 'Groupe introuvable.' });
+  insertData.source_group_id = sourceGroupId;
+  insertData.source_group_name = String(group.name || 'Groupe').slice(0, 120);
+  insertData.source_group_photo = group.profile_photo || null;
+}
 if (insertData.audience === 'circle') insertData.circle_id = Number(req.body.circleId) || null;
 if (!['image', 'video', 'text', 'audio'].includes(type)) return res.status(400).json({ error: 'Type de story invalide.' });
 if (type !== 'text' && !mediaUrl) return res.status(400).json({ error: 'Photo ou vidéo manquante.' });
