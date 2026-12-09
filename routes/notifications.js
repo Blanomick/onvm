@@ -76,6 +76,9 @@ const db = require("../db");
         target = n.entity_id ? `/story/${n.entity_id}` : "/publication";
       }
 
+      if (n.type === "referral_join") target = "/invite";
+      if (n.type === "digest") target = metadata.near ? "/pres-de-moi" : "/notifications";
+
       if (n.type === "live") {
         target = metadata.live_id ? `/lives/${metadata.live_id}` : "/lives";
       }

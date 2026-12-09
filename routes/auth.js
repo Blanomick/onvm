@@ -50,7 +50,9 @@ router.post('/register', async (req, res) => {
 let referred_by_user_id = null;
 
 if (referral_code) {
-  const inviter = await db('users').where({ referral_code }).first();
+  const refCode = String(referral_code).trim().toLowerCase();
+  const inviter = await db('users').whereRaw('LOWER(referral_code) = ?', [refCode]).first()
+    || await db('users').whereRaw('LOWER(username) = ?', [refCode]).first();
   if (inviter) {
     referred_by_user_id = inviter.id;
   } else {
@@ -75,6 +77,20 @@ if (referral_code) {
     referred_by_user_id
   })
   .returning(['id', 'username', 'email', 'profilePicture', 'referral_code', 'referred_by_user_id']);
+
+        // Parrainage : date d'arrivée (classement de la semaine) + notif au parrain
+        try {
+          const col = await require('./referral').joinedColumn();
+          if (col === 'joined_at') await db('users').where({ id: newUser.id }).update({ joined_at: db.fn.now() });
+          if (referred_by_user_id) {
+            await db('notifications').insert({
+              user_id: referred_by_user_id, actor_id: newUser.id, type: 'referral_join',
+              entity_type: 'user', entity_id: newUser.id, metadata: { actor_username: newUser.username },
+            }).onConflict(['type', 'user_id', 'actor_id', 'entity_type', 'entity_id']).ignore();
+          }
+        } catch (e) {
+          console.warn('[PARRAINAGE]', e.message);
+        }
 
         const token = createToken(newUser);
         res.status(201).json({ message: 'Utilisateur inscrit avec succès.', user: newUser, token });

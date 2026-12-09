@@ -400,6 +400,10 @@ function describe(row) {
       };
     case 'comment_publication':
       return { title: 'ONVM', body: `${who} a commenté : ${snippet}`.slice(0, 160), url: '/notifications' };
+    case 'referral_join':
+      return { title: '🎉 Parrainage', body: `${who} vient de rejoindre ONVM grâce à toi !`, url: '/invite' };
+    case 'digest':
+      return { title: meta.title || '✨ Ton résumé ONVM', body: String(meta.text || 'Regarde ce qui s’est passé sur ONVM').slice(0, 180), url: '/notifications', tag: 'digest' };
     case 'like_comment':
       return { title: 'ONVM', body: `${who} a aimé ton commentaire : ${snippet}`.slice(0, 160), url: '/notifications' };
     case 'react_comment':
@@ -447,7 +451,28 @@ async function pollNotifications() {
       : [];
     const byId = new Map(actors.map((a) => [Number(a.id), a]));
 
+    const QUIET = ['like_publication', 'like_comment', 'react_comment', 'like_story'];
+    const quietUsers = [...new Set(rows.filter((r) => QUIET.includes(r.type)).map((r) => r.user_id))];
+    const recent = new Map();
+    if (quietUsers.length) {
+      const counts = await db('notifications')
+        .whereIn('user_id', quietUsers)
+        .whereIn('type', QUIET)
+        .where('pushed_at', '>', db.raw("NOW() - INTERVAL '1 hour'"))
+        .whereNotIn('id', rows.map((r) => r.id))
+        .groupBy('user_id')
+        .select('user_id')
+        .count('* as n')
+        .catch(() => []);
+      counts.forEach((c) => recent.set(Number(c.user_id), Number(c.n)));
+    }
+
     for (const row of rows) {
+      if (QUIET.includes(row.type)) {
+        const seen = recent.get(Number(row.user_id)) || 0;
+        recent.set(Number(row.user_id), seen + 1);
+        if (seen >= 3) continue; // déjà 3 « j'aime » cette heure : on regroupe dans le résumé
+      }
       const actor = byId.get(Number(row.actor_id));
       const text = describe({ ...row, actor_username: actor?.username });
       await sendToUser(row.user_id, {
