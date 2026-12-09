@@ -55,6 +55,8 @@ function ensureStoryExtras() {
         ['source_group_id', (t) => t.integer('source_group_id').nullable()],
         ['source_group_name', (t) => t.string('source_group_name', 120).nullable()],
         ['source_group_photo', (t) => t.text('source_group_photo').nullable()],
+        // Cadrage de la photo/vidéo : 'fit' (entière, fond flou) ou 'fill' (plein écran)
+        ['media_fit', (t) => t.string('media_fit', 8).nullable()],
       ]) {
         if (!(await db.schema.hasColumn('stories', column))) await db.schema.alterTable('stories', add);
       }
@@ -298,6 +300,7 @@ if (overlays) insertData.overlays = overlays;
 const music = cleanJson(req.body.music, 4000);
 if (music) insertData.music = music;
 if (['followers', 'close', 'circle'].includes(req.body.audience)) insertData.audience = req.body.audience;
+if (['fit', 'fill'].includes(req.body.mediaFit)) insertData.media_fit = req.body.mediaFit;
 const sourceGroupId = Number(req.body.sourceGroupId) || null;
 if (sourceGroupId) {
   const member = await db('group_members').where({ group_id: sourceGroupId, user_id: Number(userId) }).first();

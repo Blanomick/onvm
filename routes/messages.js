@@ -318,6 +318,10 @@ function storyMetadata(value) {
     text: raw.text ? String(raw.text).slice(0, 140) : null,
     storyAt: raw.storyAt ? String(raw.storyAt).slice(0, 40) : null,
     owner: raw.owner ? String(raw.owner).slice(0, 60) : null,
+    // Plusieurs cœurs tapotés d'un coup : leurs positions
+    points: Array.isArray(raw.points)
+      ? raw.points.slice(0, 20).map((p) => ({ x: num(p?.x), y: num(p?.y) })).filter((p) => p.x != null && p.y != null)
+      : undefined,
   };
 }
 

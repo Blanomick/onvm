@@ -48,24 +48,114 @@ router.post('/create', async (req, res) => {
 
 
 
-// 🔴 Récupérer le nombre de messages non lus pour un utilisateur
-router.get('/unread/:userId', async (req, res) => {
-  const userId = parseInt(req.params.userId);
-
-  if (!userId) {
-    return res.status(400).json({ error: "ID utilisateur manquant ou invalide." });
+// ---------- Messages non lus (pastille « 2 » comme WhatsApp) ----------
+// Pour chaque discussion, on garde l'heure de dernière lecture de l'utilisateur.
+let readsReady = null;
+function ensureReads() {
+  if (!readsReady) {
+    readsReady = db.schema
+      .hasTable('chat_reads')
+      .then((has) =>
+        has
+          ? null
+          : db.schema.createTable('chat_reads', (t) => {
+              t.integer('user_id').notNullable();
+              t.string('chat_key', 40).notNullable();
+              t.timestamp('read_at', { useTz: true }).notNullable().defaultTo(db.fn.now());
+              t.primary(['user_id', 'chat_key']);
+            })
+      )
+      .catch((error) => {
+        readsReady = null;
+        throw error;
+      });
   }
+  return readsReady;
+}
 
+// Compte les non lus de chaque discussion (les discussions jamais suivies
+// commencent à zéro, pour ne pas afficher tout l'historique comme « nouveau »)
+async function unreadCounts(userId, chats) {
+  await ensureReads();
+  const reads = await db('chat_reads').where({ user_id: userId }).select('chat_key', 'read_at');
+  const readAt = new Map(reads.map((r) => [r.chat_key, r.read_at]));
+  const fresh = [];
+  const counts = {};
+  await Promise.all(
+    chats.map(async ({ key, column, id }) => {
+      if (!readAt.has(key)) {
+        fresh.push({ user_id: userId, chat_key: key });
+        counts[key] = 0;
+        return;
+      }
+      const row = await db('messages')
+        .where(column, id)
+        .whereNot('sender_id', userId)
+        .whereNull('deleted_at')
+        .where('created_at', '>', readAt.get(key))
+        .count({ n: '*' })
+        .first();
+      counts[key] = Math.min(Number(row?.n) || 0, 99);
+    })
+  );
+  if (fresh.length) {
+    await db('chat_reads').insert(fresh).onConflict(['user_id', 'chat_key']).ignore().catch(() => undefined);
+  }
+  return counts;
+}
+
+async function userChats(userId) {
+  const privates = await db('conversations')
+    .where((q) => q.where('sender_id', userId).orWhere('receiver_id', userId))
+    .select('id');
+  const groups = await db('groups as g')
+    .where((q) =>
+      q.where('g.created_by', userId).orWhereExists(function () {
+        this.select(db.raw('1')).from('group_members as gm').whereRaw('gm.group_id = g.id').andWhere('gm.user_id', userId);
+      })
+    )
+    .select('g.id');
+  return [
+    ...privates.map((c) => ({ key: `c${c.id}`, column: 'conversation_id', id: c.id, group: false })),
+    ...groups.map((g) => ({ key: `g${g.id}`, column: 'group_id', id: g.id, group: true })),
+  ];
+}
+
+// Total des non lus (pastille sur « Cercles »)
+router.get('/unread/:userId', async (req, res) => {
+  const userId = Number(req.params.userId);
+  if (!userId) return res.status(400).json({ error: 'ID utilisateur invalide.' });
   try {
-    const result = await db('messages')
-      .where('receiver_id', userId)
-      .andWhere('is_read', false)
-      .count('id as count');
-
-    res.json({ unreadCount: parseInt(result[0].count, 10) });
+    const chats = await userChats(userId);
+    const counts = await unreadCounts(userId, chats);
+    let privateCount = 0;
+    let groupCount = 0;
+    chats.forEach((c) => {
+      if (c.group) groupCount += counts[c.key] || 0;
+      else privateCount += counts[c.key] || 0;
+    });
+    res.json({ unreadCount: privateCount + groupCount, privateCount, groupCount });
   } catch (err) {
-    console.error('[ERREUR] Récupération des messages non lus :', err);
-    res.status(500).json({ error: "Erreur serveur." });
+    console.error('[ERREUR] Non lus :', err.message);
+    res.status(500).json({ error: 'Erreur serveur.' });
+  }
+});
+
+// La discussion est ouverte : tout est lu jusqu'à maintenant
+router.post('/read', async (req, res) => {
+  const userId = Number(req.body?.userId);
+  const key = String(req.body?.key || '');
+  if (!userId || !/^[cg]\d+$/.test(key)) return res.status(400).json({ error: 'Données invalides.' });
+  try {
+    await ensureReads();
+    await db('chat_reads')
+      .insert({ user_id: userId, chat_key: key, read_at: db.fn.now() })
+      .onConflict(['user_id', 'chat_key'])
+      .merge({ read_at: db.fn.now() });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[ERREUR] Lecture :', err.message);
+    res.status(500).json({ error: 'Erreur serveur.' });
   }
 });
 
@@ -185,6 +275,20 @@ router.get('/:userId', async (req, res) => {
         last_message_time:
           lastMessage?.created_at || group.created_at || null,
       });
+    }
+
+    // Non lus par discussion
+    try {
+      const counts = await unreadCounts(
+        userId,
+        conversations.map((c) => ({ key: `${c.is_group ? 'g' : 'c'}${c.id}`, column: c.is_group ? 'group_id' : 'conversation_id', id: c.id }))
+      );
+      conversations.forEach((c) => {
+        c.unread_count = counts[`${c.is_group ? 'g' : 'c'}${c.id}`] || 0;
+        c.is_unread = c.unread_count > 0;
+      });
+    } catch (error) {
+      console.error('[ERREUR] Non lus :', error.message);
     }
 
     // Les discussions ayant une activité récente apparaissent en premier.
