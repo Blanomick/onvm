@@ -1121,11 +1121,14 @@ router.post(
     const { publicationId } = req.params;
     const { userId } = req.body;
     const comment = req.body.comment || null;
+    const parentId = Number(req.body.parentId) || null;
+    const gifUrl = /^https:\/\/(media\d*\.giphy\.com|media\.tenor\.com|i\.giphy\.com)\//i.test(String(req.body.gifUrl || ''))
+      ? String(req.body.gifUrl).slice(0, 500) : null;
 
     const mediaFile = req.files?.media?.[0] || null;
     const audioFile = req.files?.audio?.[0] || null;
 
-    if (!userId || (!comment && !mediaFile && !audioFile)) {
+    if (!userId || (!comment && !mediaFile && !audioFile && !gifUrl)) {
       return res.status(400).json({ message: 'Ajoutez un texte, un média ou un audio.' });
     }
 
@@ -1137,9 +1140,23 @@ try {
     media = await storeWithFallback(toUpload, 'onvm_comments');
   }
 
+  if (!media && gifUrl) media = gifUrl;
+  const commentsPlus = require('./commentsPlus');
+  await commentsPlus.ensure().catch(() => {});
+  let parent = null;
+  if (parentId) {
+    parent = await db('commentaires').where({ id: parentId, publicationId }).first();
+  }
   const [newComment] = await db('commentaires')
-    .insert({ publicationId, userId, comment, media })
+    .insert({ publicationId, userId, comment, media, ...(parent ? { parent_id: parent.id } : {}) })
     .returning('id');
+  commentsPlus.emit(publicationId, 'comments:new', { commentId: newComment.id, userId: Number(userId), parentId: parent?.id || null });
+  if (parent && String(parent.userId) !== String(userId)) {
+    db('notifications').insert({
+      user_id: parent.userId, actor_id: userId, type: 'reply_comment', entity_type: 'comment',
+      entity_id: newComment.id, metadata: { publication_id: Number(publicationId), snippet: (comment || '').slice(0, 120) },
+    }).onConflict(['type', 'user_id', 'actor_id', 'entity_type', 'entity_id']).ignore().catch(() => {});
+  }
 
     // 🔔 Notif commentaire (schéma V2)
 const publication = await db('publications').where({ id: publicationId }).first();

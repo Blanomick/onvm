@@ -258,6 +258,8 @@ app.use('/api/lang', require('./routes/lang'));
 app.use('/api/translate', require('./routes/translate'));
 app.use('/api/presence', require('./routes/presence'));
 app.use('/api/badges', require('./routes/badges'));
+app.use('/api/comments-plus', require('./routes/commentsPlus'));
+require('./routes/commentsPlus').attachSockets(io);
 app.use('/api/stories', require('./routes/storyPlus'));
 app.use('/api/stories', require('./routes/stories'));
 app.use('/api/upload', require('./routes/uploads'));

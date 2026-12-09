@@ -53,6 +53,9 @@ const db = require("../db");
         [
           "like_publication",
           "comment_publication",
+          "like_comment",
+          "react_comment",
+          "reply_comment",
           "retweet_publication",
           "mention",
         ].includes(n.type)

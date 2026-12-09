@@ -400,6 +400,12 @@ function describe(row) {
       };
     case 'comment_publication':
       return { title: 'ONVM', body: `${who} a commenté : ${snippet}`.slice(0, 160), url: '/notifications' };
+    case 'like_comment':
+      return { title: 'ONVM', body: `${who} a aimé ton commentaire : ${snippet}`.slice(0, 160), url: '/notifications' };
+    case 'react_comment':
+      return { title: 'ONVM', body: `${who} a réagi ${meta.emoji || ''} à ton commentaire`.slice(0, 160), url: '/notifications' };
+    case 'reply_comment':
+      return { title: 'ONVM', body: `${who} t'a répondu : ${snippet}`.slice(0, 160), url: '/notifications' };
     case 'retweet_publication':
       return { title: 'ONVM', body: `${who} a partagé ta publication`, url: '/notifications' };
     case 'follow':
