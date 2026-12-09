@@ -699,12 +699,19 @@ async function hydratePublications(publications, userId) {
   }
   const likes = new Map(likeRows.map((row) => [Number(row.publicationId), Number(row.n)]));
   const liked = new Set(myLikes.map(Number));
+  let saved = new Set();
+  if (userId) {
+    await ensureVideoExtras().catch(() => undefined);
+    const rows = await db('video_saves').where({ user_id: userId }).whereIn('publication_id', ids).pluck('publication_id').catch(() => []);
+    saved = new Set(rows.map(Number));
+  }
 
   for (const publication of publications) {
     publication.media = normalizeFeedMedia(publication);
     publication.comments = commentsByPub.get(publication.id) || [];
     publication.likeCount = likes.get(Number(publication.id)) || 0;
     publication.userHasLiked = liked.has(Number(publication.id));
+    publication.savedByMe = saved.has(Number(publication.id));
   }
   return publications;
 }
@@ -744,6 +751,35 @@ function rankForYou(publications, { followed, userId }) {
 //   ?tag=football          → publications avec #football
 //   ?authorId=12           → publications d'une personne
 //   ?limit=100
+// Publications enregistrées par l'utilisateur (les plus récentes d'abord)
+router.get('/saved', async (req, res) => {
+  const userId = Number(req.query.userId) || userIdFromToken(req) || null;
+  if (!userId) return res.status(401).json({ message: 'Connecte-toi.' });
+  try {
+    await ensureVideoExtras();
+    const rows = await db('video_saves')
+      .join('publications', 'video_saves.publication_id', 'publications.id')
+      .leftJoin('users', 'publications.userId', 'users.id')
+      .where('video_saves.user_id', userId)
+      .orderBy('video_saves.created_at', 'desc')
+      .limit(200)
+      .select(
+        'publications.id',
+        'publications.userId',
+        'publications.content',
+        'publications.media',
+        'publications.mediatype',
+        'publications.created_at',
+        'users.username',
+        'users.profilePicture'
+      );
+    res.json(await hydratePublications(rows, userId));
+  } catch (err) {
+    console.error('[ERREUR] Enregistrés :', err.message);
+    res.status(500).json({ message: 'Impossible de charger tes enregistrements.' });
+  }
+});
+
 router.get('/', async (req, res) => {
   const userId = Number(req.query.userId) || userIdFromToken(req) || null;
   const feed = ['foryou', 'following'].includes(req.query.feed) ? req.query.feed : 'recent';
