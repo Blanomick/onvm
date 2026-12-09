@@ -257,6 +257,7 @@ app.use('/api/publications', require('./routes/publications'));
 app.use('/api/lang', require('./routes/lang'));
 app.use('/api/translate', require('./routes/translate'));
 app.use('/api/presence', require('./routes/presence'));
+app.use('/api/badges', require('./routes/badges'));
 app.use('/api/stories', require('./routes/storyPlus'));
 app.use('/api/stories', require('./routes/stories'));
 app.use('/api/upload', require('./routes/uploads'));
