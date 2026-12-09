@@ -90,7 +90,7 @@ async function unreadCounts(userId, chats) {
       }
       const row = await db('messages')
         .where(column, id)
-        .whereNot('sender_id', userId)
+        .whereNot('user_id', userId)
         .whereNull('deleted_at')
         .where('created_at', '>', readAt.get(key))
         .count({ n: '*' })
@@ -120,6 +120,25 @@ async function userChats(userId) {
     ...groups.map((g) => ({ key: `g${g.id}`, column: 'group_id', id: g.id, group: true })),
   ];
 }
+
+// Qui a lu la discussion et jusqu'à quand (coches bleues, même sans connexion directe)
+router.get('/seen/:key', async (req, res) => {
+  const userId = Number(req.query.userId);
+  const key = String(req.params.key || '');
+  if (!userId || !/^[cg]\d+$/.test(key)) return res.status(400).json({ error: 'Données invalides.' });
+  try {
+    await ensureReads();
+    const rows = await db('chat_reads')
+      .leftJoin('users', 'users.id', 'chat_reads.user_id')
+      .where('chat_reads.chat_key', key)
+      .whereNot('chat_reads.user_id', userId)
+      .select('chat_reads.user_id', 'chat_reads.read_at', 'users.username', 'users.profilePicture');
+    res.json(rows);
+  } catch (err) {
+    console.error('[ERREUR] Lu par :', err.message);
+    res.status(500).json({ error: 'Erreur serveur.' });
+  }
+});
 
 // Total des non lus (pastille sur « Cercles »)
 router.get('/unread/:userId', async (req, res) => {
