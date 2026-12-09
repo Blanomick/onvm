@@ -199,6 +199,10 @@ router.get('/:userId', async (req, res) => {
       return '🎤 Message vocal';
     }
 
+    if (message.type === 'call') {
+      return message.content || 'Appel';
+    }
+
     if (message.type === 'poll') {
       return `📊 ${message.content || 'Sondage'}`;
     }
@@ -217,6 +221,36 @@ router.get('/:userId', async (req, res) => {
     }
 
     return null;
+  }
+
+  // Dernier message : envoyé par moi ? déjà lu ? appel manqué ?
+  await ensureReads().catch(() => undefined);
+  async function lastInfo(message, key) {
+    if (!message) return {};
+    const mine = Number(message.user_id) === userId;
+    let read = false;
+    if (mine) {
+      const row = await db('chat_reads')
+        .where({ chat_key: key })
+        .whereNot('user_id', userId)
+        .where('read_at', '>=', message.created_at)
+        .first()
+        .catch(() => null);
+      read = Boolean(row);
+    }
+    let call = null;
+    if (message.type === 'call') {
+      let meta = message.metadata;
+      if (typeof meta === 'string') {
+        try {
+          meta = JSON.parse(meta);
+        } catch {
+          meta = null;
+        }
+      }
+      call = { status: meta?.status || 'missed', type: meta?.callType || 'audio' };
+    }
+    return { last_from_me: mine, last_read: read, last_call: call };
   }
 
   try {
@@ -257,6 +291,7 @@ router.get('/:userId', async (req, res) => {
         last_message: messagePreview(lastMessage),
         last_message_time:
           lastMessage?.created_at || conversation.created_at || null,
+        ...(await lastInfo(lastMessage, `c${conversation.id}`)),
       });
     }
 
@@ -293,6 +328,7 @@ router.get('/:userId', async (req, res) => {
         last_message: messagePreview(lastMessage),
         last_message_time:
           lastMessage?.created_at || group.created_at || null,
+        ...(await lastInfo(lastMessage, `g${group.id}`)),
       });
     }
 

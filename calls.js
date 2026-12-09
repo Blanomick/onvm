@@ -100,6 +100,33 @@ module.exports = function installCalls(io, db, push) {
     return servers;
   }
 
+  async function logCall(call, reason) {
+    if (!call.conversationId) return;
+    const answered = Boolean(call.acceptedAt);
+    const status = answered ? "completed" : reason === "declined" ? "declined" : "missed";
+    const duration = answered ? Math.max(0, Math.round((Date.now() - call.acceptedAt) / 1000)) : 0;
+    const kind = call.type === "video" ? "vidéo" : "vocal";
+    const label =
+      status === "completed"
+        ? `Appel ${kind} · ${duration >= 60 ? `${Math.floor(duration / 60)} min ${String(duration % 60).padStart(2, "0")} s` : `${duration} s`}`
+        : status === "declined"
+          ? `Appel ${kind} refusé`
+          : `Appel ${kind} manqué`;
+    const [row] = await db("messages")
+      .insert({
+        conversation_id: call.conversationId,
+        user_id: call.from,
+        type: "call",
+        content: label,
+        metadata: JSON.stringify({ callType: call.type === "video" ? "video" : "audio", status, duration, callId: call.id }),
+        created_at: new Date(),
+      })
+      .returning("*");
+    if (row && io) {
+      io.to(`chat:${call.conversationId}`).emit("chat:message", { ...row, sender_id: call.from });
+    }
+  }
+
   function finish(call, reason) {
     if (!call || calls.get(call.id) !== call) return;
 
@@ -115,6 +142,9 @@ module.exports = function installCalls(io, db, push) {
       .to(room(call.from))
       .to(room(call.to))
       .emit("call:ended", { callId: call.id, reason });
+
+    // Trace de l'appel dans la discussion : « Appel vocal manqué », « Appel vidéo · 3 min »
+    logCall(call, reason).catch((error) => console.warn("[APPELS] journal :", error.message));
 
     // Arrête la sonnerie sur le téléphone du destinataire
     if (push && call.state === "ringing") {
@@ -328,6 +358,7 @@ module.exports = function installCalls(io, db, push) {
 
       call.calleeSocket = socket.id;
       call.state = "accepted";
+      call.acceptedAt = Date.now();
 
       clearInterval(call.ringTimer);
       clearTimeout(call.timer);
