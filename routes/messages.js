@@ -495,18 +495,42 @@ async function handleSendMessage(req, res) {
 /* ---------- Ouvrir un document (PDF, ZIP…) ----------
    Cloudinary bloque l'affichage direct des PDF et ZIP sur les comptes
    gratuits (erreur 401). On passe par un lien de téléchargement signé. */
-router.get('/file', (req, res) => {
+// Téléchargement : on renvoie le fichier nous-mêmes avec son vrai nom
+// (« Content-Disposition: attachment ») pour qu'il s'enregistre sur le téléphone.
+async function streamDownload(res, source, name) {
+  const upstream = await fetch(source);
+  if (!upstream.ok || !upstream.body) {
+    return res.status(upstream.status === 404 ? 404 : 502).send('Fichier introuvable.');
+  }
+  const safe = String(name || 'document').replace(/[\r\n"\\/]/g, '_').slice(0, 150) || 'document';
+  const ascii = safe.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\x20-\x7E]/g, '_');
+  res.set('Content-Type', upstream.headers.get('content-type') || 'application/octet-stream');
+  const len = upstream.headers.get('content-length');
+  if (len) res.set('Content-Length', len);
+  res.set('Content-Disposition', `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(safe)}`);
+  res.set('Cache-Control', 'private, max-age=3600');
+  const { Readable } = require('stream');
+  Readable.fromWeb(upstream.body).on('error', () => res.end()).pipe(res);
+  return undefined;
+}
+
+router.get('/file', async (req, res) => {
   try {
     const url = new URL(String(req.query.u || ''));
+    const download = req.query.dl === '1';
+    const name = String(req.query.name || '') || decodeURIComponent(url.pathname.split('/').pop() || 'document');
     const cloud = process.env.CLOUDINARY_CLOUD_NAME;
     const match = url.hostname === 'res.cloudinary.com'
-      ? url.pathname.match(new RegExp(`^/${cloud}/(raw|image)/upload/(?:v\\d+/)?(.+)$`))
+      ? url.pathname.match(new RegExp(`^/${cloud}/(raw|image|video)/upload/(?:v\\d+/)?(.+)$`))
       : null;
-    if (!match || !process.env.CLOUDINARY_API_SECRET) return res.redirect(302, url.toString());
+    if (!match || !process.env.CLOUDINARY_API_SECRET) {
+      if (download && url.hostname === 'res.cloudinary.com') return await streamDownload(res, url.toString(), name);
+      return res.redirect(302, url.toString());
+    }
     const resourceType = match[1];
     let publicId = decodeURIComponent(match[2]);
     let format = '';
-    if (resourceType === 'image') {
+    if (resourceType === 'image' || resourceType === 'video') {
       const dot = publicId.lastIndexOf('.');
       if (dot > 0) {
         format = publicId.slice(dot + 1);
@@ -517,12 +541,18 @@ router.get('/file', (req, res) => {
       resource_type: resourceType,
       type: 'upload',
       expires_at: Math.round(Date.now() / 1000) + 3600,
-      attachment: req.query.dl === '1',
+      attachment: download,
     });
+    if (download) {
+      // Lien signé d'abord ; s'il est refusé (fichier public), on prend le lien direct
+      const probe = await fetch(signed, { method: 'HEAD' }).catch(() => null);
+      return await streamDownload(res, probe && probe.ok ? signed : url.toString(), name);
+    }
     res.set('Cache-Control', 'no-store');
     return res.redirect(302, signed);
   } catch {
-    return res.status(400).send('Lien de fichier invalide.');
+    if (!res.headersSent) return res.status(400).send('Lien de fichier invalide.');
+    return undefined;
   }
 });
 
