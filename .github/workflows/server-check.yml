@@ -6,10 +6,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Tester le serveur ONVM
+        shell: bash {0}
         run: |
           S=https://onvm-z085.onrender.com
-          for p in / /api/calls/relay-status /api/push/config /api/ota/latest "/api/publications?limit=1" /api/nouchi "/api/referral/stats/28" "/api/comments-plus/1"; do
+          for p in /api/calls/relay-status / /api/ota/latest "/api/publications?limit=1" /api/nouchi; do
             echo "=== $p"
-            curl -s -m 100 -o /tmp/out -w "HTTP %{http_code} en %{time_total}s\n" "$S$p" || echo "pas de reponse"
-            head -c 300 /tmp/out; echo
+            rm -f /tmp/out /tmp/h
+            curl -s -m 120 -D /tmp/h -o /tmp/out -w "HTTP %{http_code} en %{time_total}s\n" "$S$p"
+            grep -i "^HTTP\|x-render\|rndr-id" /tmp/h 2>/dev/null
+            head -c 300 /tmp/out 2>/dev/null; echo
           done
+          echo "=== DNS"; getent hosts onvm-z085.onrender.com
