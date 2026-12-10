@@ -1,0 +1,15 @@
+name: server-check
+on:
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tester le serveur ONVM
+        run: |
+          S=https://onvm-z085.onrender.com
+          for p in / /api/calls/relay-status /api/push/config /api/ota/latest "/api/publications?limit=1" /api/nouchi "/api/referral/stats/28" "/api/comments-plus/1"; do
+            echo "=== $p"
+            curl -s -m 100 -o /tmp/out -w "HTTP %{http_code} en %{time_total}s\n" "$S$p" || echo "pas de reponse"
+            head -c 300 /tmp/out; echo
+          done
