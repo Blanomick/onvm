@@ -509,6 +509,7 @@ router.get('/videos', async (req, res) => {
       savedByMe: saved.has(p.id),
       isFollowing: following.has(p.userId),
       commune: p.commune || null,
+      allow_download: p.allow_download !== false,
     }));
 
     // 👑 Médias des comptes Premium : floutés pour les comptes gratuits
