@@ -400,6 +400,10 @@ function describe(row) {
       };
     case 'comment_publication':
       return { title: 'ONVM', body: `${who} a commenté : ${snippet}`.slice(0, 160), url: '/notifications' };
+    case 'wallet_credit':
+      return { title: '👛 Portefeuille rechargé', body: `+${meta.amount || ''} F sur ton portefeuille ONVM`, url: '/premium' };
+    case 'premium_expired':
+      return { title: '👑 Premium terminé', body: 'Ton solde ne suffisait pas pour renouveler ONVM Premium. Recharge pour continuer.', url: '/premium' };
     case 'scheduled_failed':
       return { title: '⏰ Envoi programmé raté', body: `Ton ${meta.kind === 'story' ? 'story' : meta.kind === 'publication' ? 'publication' : 'message'} programmé n’a pas pu partir. Ouvre ONVM pour réessayer.`, url: '/programmes' };
     case 'referral_join':

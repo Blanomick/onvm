@@ -262,6 +262,7 @@ app.use('/api/comments-plus', require('./routes/commentsPlus'));
 app.use('/api/nouchi', require('./routes/nouchi'));
 app.use('/api/referral', require('./routes/referral'));
 app.use('/api/scheduled', require('./routes/scheduled'));
+app.use('/api/premium', require('./routes/premium'));
 require('./routes/commentsPlus').attachSockets(io);
 app.use('/api/stories', require('./routes/storyPlus'));
 app.use('/api/stories', require('./routes/stories'));
@@ -604,6 +605,7 @@ async function startServer() {
   await push.init(db);
   require('./digest').startDigest();
   require('./routes/scheduled').startScheduler();
+  require('./routes/premium').startPremium();
 
   // Initialise le suivi des lectures et la présence.
   await installMessaging(io, db);

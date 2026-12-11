@@ -27,6 +27,8 @@ router.get('/:userId/balance', async (req, res) => {
 
         await ensureWalletExists(userId);
 
+        const fresh = await db('onvm_wallet').where({ user_id: Number(userId) }).first().catch(() => null);
+        if (fresh) return res.status(200).json({ balance: Number(fresh.balance) || 0 });
         const wallet = await db('wallet').select('balance').where({ userId }).first();
 
         console.log(`[LOG] Solde récupéré pour utilisateur ID ${userId} : ${wallet ? wallet.balance : 0}`);
@@ -38,8 +40,21 @@ router.get('/:userId/balance', async (req, res) => {
     }
 });
 
+// Sécurité : l'ancien portefeuille ne peut plus être crédité par n'importe qui.
+// Les recharges passent par /api/premium/admin/credit (administration ONVM).
+const jwt = require('jsonwebtoken');
+function tokenUser(req) {
+    const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    if (!token || !process.env.JWT_SECRET) return null;
+    try { return Number(jwt.verify(token, process.env.JWT_SECRET)?.id) || null; } catch { return null; }
+}
+
 // Route **POST** : Ajouter de l'argent au portefeuille d'un utilisateur (earn)
 router.post('/earn', async (req, res) => {
+    const caller = tokenUser(req);
+    if (!caller || !(await require('./premium').isAdmin(caller))) {
+        return res.status(403).json({ error: 'Réservé à l’administration ONVM.' });
+    }
     try {
         const { userId, amount } = req.body;
 
@@ -74,6 +89,10 @@ router.post('/earn', async (req, res) => {
 
 // Route **POST** : Dépenser de la monnaie (spend)
 router.post('/spend', async (req, res) => {
+    const caller = tokenUser(req);
+    if (!caller || caller !== Number(req.body?.userId)) {
+        return res.status(403).json({ error: 'Non autorisé.' });
+    }
     try {
         const { userId, amount } = req.body;
 

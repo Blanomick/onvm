@@ -511,6 +511,12 @@ router.get('/videos', async (req, res) => {
       commune: p.commune || null,
     }));
 
+    // 👑 Médias des comptes Premium : floutés pour les comptes gratuits
+    await require('./premium').gateMedia(items, userId);
+    items.forEach((it) => {
+      if (it.locked) it.video = { locked: true, blurUrl: it.media?.[0]?.blurUrl || null };
+    });
+
     const last = collected[collected.length - 1];
     res.json({
       items,
@@ -570,6 +576,8 @@ router.post(
       try { remoteMedia = JSON.parse(remoteMedia); } catch { remoteMedia = []; }
     }
     remoteMedia = cleanRemoteMedia(remoteMedia);
+    const allowDownload = !['false', '0', 'off'].includes(String(req.body.allowDownload ?? 'true').toLowerCase());
+    await require('./premium').ensureReady().catch(() => {});
 
     if (!userId || (!content && mediaFiles.length === 0 && remoteMedia.length === 0)) {
       return res.status(400).json({ message: 'Veuillez ajouter un texte ou un fichier média.' });
@@ -602,7 +610,8 @@ router.post(
           content,
           // on stocke le tableau [{url,kind}] en JSON dans la colonne "media" (type TEXT/JSON)
           media: uploads.length ? JSON.stringify(uploads) : null,
-          mediatype: mediaType
+          mediatype: mediaType,
+          allow_download: allowDownload,
         })
         .returning(['id']);
 
@@ -713,6 +722,8 @@ async function hydratePublications(publications, userId) {
     publication.userHasLiked = liked.has(Number(publication.id));
     publication.savedByMe = saved.has(Number(publication.id));
   }
+  // 👑 Médias des comptes Premium : floutés pour les comptes gratuits
+  await require('./premium').gateMedia(publications, userId);
   return publications;
 }
 
