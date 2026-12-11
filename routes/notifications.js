@@ -77,6 +77,7 @@ const db = require("../db");
       }
 
       if (n.type === "referral_join") target = "/invite";
+      if (n.type === "scheduled_failed") target = "/programmes";
       if (n.type === "digest") target = metadata.near ? "/pres-de-moi" : "/notifications";
 
       if (n.type === "live") {

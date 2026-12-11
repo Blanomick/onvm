@@ -400,6 +400,8 @@ function describe(row) {
       };
     case 'comment_publication':
       return { title: 'ONVM', body: `${who} a commenté : ${snippet}`.slice(0, 160), url: '/notifications' };
+    case 'scheduled_failed':
+      return { title: '⏰ Envoi programmé raté', body: `Ton ${meta.kind === 'story' ? 'story' : meta.kind === 'publication' ? 'publication' : 'message'} programmé n’a pas pu partir. Ouvre ONVM pour réessayer.`, url: '/programmes' };
     case 'referral_join':
       return { title: '🎉 Parrainage', body: `${who} vient de rejoindre ONVM grâce à toi !`, url: '/invite' };
     case 'digest':
