@@ -405,6 +405,12 @@ async function handleSendMessage(req, res) {
       // Réaction ou réponse à une story : carte avec la miniature
       const storyMeta = storyMetadata(req.body.metadata);
       if (storyMeta) metadata = storyMeta;
+      // Sticker ou GIF : affiché en grand, sans bulle
+      const extra = parseJson(req.body.metadata) || {};
+      if (!storyMeta && media && ['sticker', 'gif'].includes(extra.kind)) {
+        metadata = { kind: extra.kind };
+        media_type = 'image';
+      }
     } else if (type === 'voice') {
       if (!voice_url) return res.status(400).json({ error: 'voice_url requis pour un message vocal.' });
     } else if (type === 'poll') {

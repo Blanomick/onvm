@@ -1135,7 +1135,8 @@ router.post(
     const comment = req.body.comment || null;
     const parentId = Number(req.body.parentId) || null;
     const gifUrl = /^https:\/\/(media\d*\.giphy\.com|media\.tenor\.com|i\.giphy\.com)\//i.test(String(req.body.gifUrl || ''))
-      ? String(req.body.gifUrl).slice(0, 500) : null;
+      ? String(req.body.gifUrl).slice(0, 500)
+      : require('./stickers').validSticker(req.body.gifUrl) ? String(req.body.gifUrl) : null;
 
     const mediaFile = req.files?.media?.[0] || null;
     const audioFile = req.files?.audio?.[0] || null;

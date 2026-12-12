@@ -263,6 +263,7 @@ app.use('/api/nouchi', require('./routes/nouchi'));
 app.use('/api/referral', require('./routes/referral'));
 app.use('/api/scheduled', require('./routes/scheduled'));
 app.use('/api/premium', require('./routes/premium'));
+app.use('/api/stickers', require('./routes/stickers'));
 require('./routes/commentsPlus').attachSockets(io);
 app.use('/api/stories', require('./routes/storyPlus'));
 app.use('/api/stories', require('./routes/stories'));
