@@ -787,6 +787,17 @@ router.get('/group/:groupId', async (req, res) => {
       return res.status(404).json({ error: 'Groupe introuvable' });
     }
 
+    // Retiré du cercle = le cercle n'existe plus pour lui (pas même les anciens messages)
+    let viewerId = null;
+    try {
+      const raw = (req.header('Authorization') || '').replace(/^Bearer\s+/i, '');
+      viewerId = Number(require('jsonwebtoken').verify(raw, process.env.JWT_SECRET)?.id) || null;
+    } catch { viewerId = null; }
+    if (!viewerId) return res.status(401).json({ error: 'Reconnecte-toi.' });
+    if (!(await canAccess({ group_id: Number(groupId) }, viewerId))) {
+      return res.status(404).json({ error: 'Groupe introuvable', gone: true });
+    }
+
     await ensureMessageExtras().catch(() => undefined);
     const messages = await enrichMessages(
       await db('messages')

@@ -125,7 +125,11 @@ async function kickSockets(io, groupId, userId) {
     if (!io) return;
     const room = `chat:group_${groupId}`;
     const sockets = await io.in(room).fetchSockets();
-    sockets.filter((sk) => Number(sk.data?.userId) === Number(userId)).forEach((sk) => sk.leave(room));
+    sockets.filter((sk) => Number(sk.data?.userId) === Number(userId)).forEach((sk) => {
+      // Signal discret à son appli : le cercle disparaît de son écran
+      sk.emit('group:gone', { groupId: Number(groupId) });
+      sk.leave(room);
+    });
   } catch (e) {
     console.warn('[cercle] sortie silencieuse :', e.message);
   }
@@ -146,7 +150,7 @@ router.get('/:groupId/info', async (req, res) => {
     const userId = tokenUser(req) || Number(req.query.userId) || null;
     const { group, role } = await roleOf(req.params.groupId, userId);
     if (!group) return res.status(404).json({ error: 'Cercle introuvable' });
-    if (!role) return res.status(403).json({ error: 'Tu ne fais pas partie de ce cercle.' });
+    if (!role) return res.status(404).json({ error: 'Cercle introuvable', gone: true });
     const members = await db('group_members')
       .join('users', 'group_members.user_id', 'users.id')
       .where('group_members.group_id', group.id)
