@@ -77,6 +77,7 @@ const db = require("../db");
       }
 
       if (n.type === "referral_join") target = "/invite";
+      if (n.type === "group_join_request" || n.type === "group_join_accepted") target = `/chat/group/${metadata.group_id}`;
       if (n.type === "scheduled_failed") target = "/programmes";
       if (n.type === "wallet_credit" || n.type === "premium_expired") target = "/premium";
       if (n.type === "digest") target = metadata.near ? "/pres-de-moi" : "/notifications";

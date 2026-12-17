@@ -2,7 +2,31 @@
 module.exports = function attachWebRTCSockets(io) {
   io.on("connection", (socket) => {
     // Rejoindre/Quittter une room de chat
-    socket.on("chat:join", ({ chatId }) => socket.join(`chat:${chatId}`));
+    socket.on("chat:join", async ({ chatId, token } = {}) => {
+      if (!chatId) return;
+      const id = String(chatId);
+      let userId = Number(socket.data?.userId) || null;
+      const raw = token || socket.handshake?.auth?.token;
+      if (raw && process.env.JWT_SECRET) {
+        try { userId = Number(require("jsonwebtoken").verify(raw, process.env.JWT_SECRET)?.id) || userId; } catch { /* jeton invalide */ }
+      }
+      if (userId) socket.data.userId = userId;
+      // Cercle : réservé à ses membres (un membre retiré n'entend plus rien)
+      const group = /^group_(\d+)$/.exec(id);
+      if (group) {
+        if (!userId) return;
+        try {
+          const db = require("../db");
+          const g = await db("groups").where({ id: Number(group[1]) }).first();
+          const member = g && (Number(g.created_by) === userId
+            || await db("group_members").where({ group_id: g.id, user_id: userId }).first());
+          if (!member) return;
+        } catch {
+          return;
+        }
+      }
+      socket.join(`chat:${id}`);
+    });
 
     // « … est en train d'écrire » : relayé aux autres membres de la discussion
     socket.on("chat:typing", ({ chatId, userId, username, typing } = {}) => {

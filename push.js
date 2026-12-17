@@ -400,6 +400,10 @@ function describe(row) {
       };
     case 'comment_publication':
       return { title: 'ONVM', body: `${who} a commenté : ${snippet}`.slice(0, 160), url: '/notifications' };
+    case 'group_join_request':
+      return { title: '🔒 Demande pour rejoindre', body: `${who} veut rejoindre ${meta.group_name || 'ton cercle privé'}`, url: `/chat/group/${meta.group_id}` };
+    case 'group_join_accepted':
+      return { title: '✅ Demande acceptée', body: `Tu fais maintenant partie de ${meta.group_name || 'ce cercle'}`, url: `/chat/group/${meta.group_id}` };
     case 'wallet_credit':
       return { title: '👛 Portefeuille rechargé', body: `+${meta.amount || ''} F sur ton portefeuille ONVM`, url: '/premium' };
     case 'premium_expired':

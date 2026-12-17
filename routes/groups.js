@@ -39,26 +39,24 @@ router.post('/', async (req, res) => {
   }
 });
 
-// 🔥 AJOUT MEMBRE
+// 🔥 AJOUT MEMBRE (membre du cercle ; admin seulement si le cercle est privé)
 router.post('/:groupId/add-member', async (req, res) => {
   try {
+    await ensurePrivacy();
     const { groupId } = req.params;
     const { user_id } = req.body;
-
-    if (!user_id) {
-      return res.status(400).json({ error: 'user_id requis' });
-    }
-
-    await db('group_members').insert({
-      group_id: groupId,
-      user_id,
-      role: 'member',
-    });
-
+    if (!user_id) return res.status(400).json({ error: 'user_id requis' });
+    const actor = tokenUser(req);
+    if (!actor) return res.status(401).json({ error: 'Reconnecte-toi.' });
+    const { group, role } = await roleOf(groupId, actor);
+    if (!group) return res.status(404).json({ error: 'Cercle introuvable' });
+    if (!role) return res.status(403).json({ error: 'Tu ne fais pas partie de ce cercle.' });
+    if (group.is_private && role !== 'admin') return res.status(403).json({ error: 'Cercle privé : seuls les admins ajoutent des membres.' });
+    await db('group_members').insert({ group_id: group.id, user_id, role: 'member' }).onConflict().ignore();
+    await db('group_join_requests').where({ group_id: group.id, user_id }).del().catch(() => {});
     res.json({ success: true });
-
   } catch (err) {
-    console.error('[ERREUR] Ajout membre :', err);
+    console.error('[ERREUR] Ajout membre :', err.message);
     res.status(500).json({ error: 'Erreur serveur' });
   }
 });
@@ -99,6 +97,40 @@ async function ensurePhotoColumn() {
   }
 }
 
+// 🔒 Cercles privés : colonne + demandes pour rejoindre
+let privacyReady = null;
+function ensurePrivacy() {
+  if (!privacyReady) {
+    privacyReady = (async () => {
+      if (!(await db.schema.hasColumn('groups', 'is_private'))) {
+        await db.schema.alterTable('groups', (t) => t.boolean('is_private').notNullable().defaultTo(false));
+      }
+      if (!(await db.schema.hasTable('group_join_requests'))) {
+        await db.schema.createTable('group_join_requests', (t) => {
+          t.increments('id');
+          t.integer('group_id').notNullable().index();
+          t.integer('user_id').notNullable();
+          t.timestamp('created_at', { useTz: true }).defaultTo(db.fn.now());
+          t.unique(['group_id', 'user_id']);
+        });
+      }
+    })().catch((e) => { privacyReady = null; throw e; });
+  }
+  return privacyReady;
+}
+
+// Retire en silence les connexions temps réel d'un membre retiré
+async function kickSockets(io, groupId, userId) {
+  try {
+    if (!io) return;
+    const room = `chat:group_${groupId}`;
+    const sockets = await io.in(room).fetchSockets();
+    sockets.filter((sk) => Number(sk.data?.userId) === Number(userId)).forEach((sk) => sk.leave(room));
+  } catch (e) {
+    console.warn('[cercle] sortie silencieuse :', e.message);
+  }
+}
+
 async function roleOf(groupId, userId) {
   const group = await db('groups').where({ id: groupId }).first();
   if (!group) return { group: null, role: null };
@@ -110,6 +142,7 @@ async function roleOf(groupId, userId) {
 router.get('/:groupId/info', async (req, res) => {
   try {
     await ensurePhotoColumn().catch(() => undefined);
+    await ensurePrivacy().catch(() => undefined);
     const userId = tokenUser(req) || Number(req.query.userId) || null;
     const { group, role } = await roleOf(req.params.groupId, userId);
     if (!group) return res.status(404).json({ error: 'Cercle introuvable' });
@@ -126,6 +159,11 @@ router.get('/:groupId/info', async (req, res) => {
       created_by: group.created_by,
       created_at: group.created_at,
       myRole: role,
+      is_private: Boolean(group.is_private),
+      requests: role === 'admin' && group.is_private
+        ? await db('group_join_requests as r').join('users as u', 'u.id', 'r.user_id').where('r.group_id', group.id)
+          .select('u.id', 'u.username', 'u.profilePicture', 'r.created_at').orderBy('r.created_at', 'desc').catch(() => [])
+        : [],
       members: members.map((m) => ({ ...m, role: Number(m.id) === Number(group.created_by) ? 'admin' : m.role || 'member' })),
     });
   } catch (err) {
@@ -150,6 +188,10 @@ router.put('/:groupId', async (req, res) => {
       const value = String(req.body.profile_photo || '');
       patch.profile_photo = /^https:\/\//i.test(value) ? value : null;
     }
+    if (typeof req.body.is_private === 'boolean') {
+      await ensurePrivacy();
+      patch.is_private = req.body.is_private;
+    }
     if (!Object.keys(patch).length) return res.status(400).json({ error: 'Rien à modifier.' });
     await db('groups').where({ id: group.id }).update(patch);
     res.json({ ...group, ...patch });
@@ -171,8 +213,11 @@ router.delete('/:groupId/members/:userId', async (req, res) => {
     if (Number(group.created_by) === target && actor !== target) {
       return res.status(403).json({ error: 'Le créateur ne peut pas être retiré.' });
     }
+    // Retrait silencieux : aucun message dans le cercle, aucune notification
     await db('group_members').where({ group_id: group.id, user_id: target }).del();
-    res.json({ ok: true });
+    await db('notifications').where({ user_id: target }).whereRaw("metadata->>'group_id' = ?", [String(group.id)]).del().catch(() => {});
+    await kickSockets(req.io, group.id, target);
+    res.json({ ok: true, silent: true });
   } catch (err) {
     console.error('[ERREUR] Retirer membre :', err.message);
     res.status(500).json({ error: 'Erreur serveur' });
@@ -207,6 +252,7 @@ router.get('/join/:code', async (req, res) => {
   try {
     await ensureInviteColumn();
     await ensurePhotoColumn().catch(() => undefined);
+    await ensurePrivacy().catch(() => undefined);
     const group = await db('groups').where({ invite_code: String(req.params.code) }).first();
     if (!group) return res.status(404).json({ error: 'Ce lien d’invitation n’est plus valable.' });
     const members = await db('group_members')
@@ -221,7 +267,10 @@ router.get('/join/:code', async (req, res) => {
       description: group.description || '',
       profile_photo: group.profile_photo || null,
       membersCount: members.length,
-      members: members.slice(0, 6),
+      // cercle privé : on ne montre pas qui est dedans avant d'être accepté
+      members: group.is_private ? [] : members.slice(0, 6),
+      isPrivate: Boolean(group.is_private),
+      requested: Boolean(userId && group.is_private && await db('group_join_requests').where({ group_id: group.id, user_id: userId }).first().catch(() => null)),
       isMember: Boolean(userId && (members.some((m) => Number(m.id) === userId) || Number(group.created_by) === userId)),
     });
   } catch (err) {
@@ -239,6 +288,20 @@ router.post('/join/:code', async (req, res) => {
     const group = await db('groups').where({ invite_code: String(req.params.code) }).first();
     if (!group) return res.status(404).json({ error: 'Ce lien d’invitation n’est plus valable.' });
     const already = await db('group_members').where({ group_id: group.id, user_id: userId }).first();
+    // 🔒 Cercle privé : une demande, que les admins acceptent ou refusent
+    await ensurePrivacy().catch(() => undefined);
+    if (!already && Number(group.created_by) !== userId && group.is_private) {
+      await db('group_join_requests').insert({ group_id: group.id, user_id: userId }).onConflict(['group_id', 'user_id']).ignore();
+      const admins = await db('group_members').where({ group_id: group.id, role: 'admin' }).pluck('user_id');
+      const ids = [...new Set([Number(group.created_by), ...admins.map(Number)])];
+      for (const admin of ids) {
+        await db('notifications').insert({
+          user_id: admin, actor_id: userId, type: 'group_join_request', entity_type: 'group', entity_id: group.id,
+          metadata: { group_id: group.id, group_name: group.name },
+        }).onConflict(['type', 'user_id', 'actor_id', 'entity_type', 'entity_id']).ignore().catch(() => {});
+      }
+      return res.json({ ok: true, groupId: group.id, requested: true });
+    }
     if (!already && Number(group.created_by) !== userId) {
       await db('group_members').insert({ group_id: group.id, user_id: userId, role: 'member' });
       // Message dans le cercle : « X a rejoint le cercle »
@@ -274,6 +337,8 @@ router.get('/:groupId/invite', async (req, res) => {
     const { group, role } = await roleOf(req.params.groupId, userId);
     if (!group) return res.status(404).json({ error: 'Cercle introuvable' });
     if (!role) return res.status(403).json({ error: 'Tu ne fais pas partie de ce cercle.' });
+    await ensurePrivacy().catch(() => undefined);
+    if (group.is_private && role !== 'admin') return res.status(403).json({ error: 'Cercle privé : seuls les admins partagent le lien.', private: true });
     res.json(await inviteFor(group));
   } catch (err) {
     console.error('[ERREUR] Lien d’invitation :', err.message);
@@ -297,4 +362,33 @@ router.post('/:groupId/invite/reset', async (req, res) => {
   }
 });
 
+// 🔒 Demandes pour rejoindre un cercle privé : accepter ou refuser (admins)
+router.post('/:groupId/requests/:userId', async (req, res) => {
+  try {
+    await ensurePrivacy();
+    const actor = tokenUser(req);
+    if (!actor) return res.status(401).json({ error: 'Reconnecte-toi.' });
+    const { group, role } = await roleOf(req.params.groupId, actor);
+    if (!group) return res.status(404).json({ error: 'Cercle introuvable' });
+    if (role !== 'admin') return res.status(403).json({ error: 'Réservé aux admins.' });
+    const target = Number(req.params.userId);
+    const request = await db('group_join_requests').where({ group_id: group.id, user_id: target }).first();
+    if (!request) return res.status(404).json({ error: 'Demande introuvable.' });
+    await db('group_join_requests').where({ id: request.id }).del();
+    if (req.body?.approve) {
+      await db('group_members').insert({ group_id: group.id, user_id: target, role: 'member' }).onConflict().ignore();
+      await db('notifications').insert({
+        user_id: target, actor_id: actor, type: 'group_join_accepted', entity_type: 'group', entity_id: group.id,
+        metadata: { group_id: group.id, group_name: group.name },
+      }).onConflict(['type', 'user_id', 'actor_id', 'entity_type', 'entity_id']).ignore().catch(() => {});
+    }
+    // un refus se fait en silence
+    res.json({ ok: true, approved: Boolean(req.body?.approve) });
+  } catch (err) {
+    console.error('[ERREUR] Demande cercle :', err.message);
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
 module.exports = router;
+module.exports.ensurePrivacy = ensurePrivacy;

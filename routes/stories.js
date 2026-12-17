@@ -306,6 +306,9 @@ if (sourceGroupId) {
   const member = await db('group_members').where({ group_id: sourceGroupId, user_id: Number(userId) }).first();
   if (!member) return res.status(403).json({ error: 'Tu ne fais pas partie de ce groupe.' });
   const group = await db('groups').where({ id: sourceGroupId }).first();
+  if (group?.is_private) {
+    return res.status(403).json({ error: 'Cercle privé : son contenu ne peut pas être partagé en story.' });
+  }
   if (!group) return res.status(404).json({ error: 'Groupe introuvable.' });
   insertData.source_group_id = sourceGroupId;
   insertData.source_group_name = String(group.name || 'Groupe').slice(0, 120);
