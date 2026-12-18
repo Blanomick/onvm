@@ -145,11 +145,12 @@ module.exports = async function installMessaging(io, db) {
     const userId = socket.data.userId;
 
     // Une session expirée ne doit pas rester affichée en ligne.
-    const expiryTimer = socket.data.expiresAt
-      ? setTimeout(
-          () => socket.disconnect(true),
-          Math.max(0, socket.data.expiresAt - Date.now())
-        )
+    // setTimeout ne supporte pas plus de ~24,8 jours : au-delà, Node le ramène
+    // à 1 ms et coupait le socket en boucle (jetons valables 60 jours).
+    const MAX_DELAY = 2147483647;
+    const leftMs = socket.data.expiresAt ? socket.data.expiresAt - Date.now() : null;
+    const expiryTimer = leftMs != null && leftMs < MAX_DELAY
+      ? setTimeout(() => socket.disconnect(true), Math.max(0, leftMs))
       : null;
 
     socket.on("disconnect", () => {
