@@ -61,8 +61,24 @@ WHERE f."followerId" = ?
         return [];
       });
 
+    // Recherche par numéro de téléphone (seulement les comptes qui l'acceptent)
+    let phoneResults = [];
+    try {
+      const phoneLib = require('./phone');
+      if (phoneLib.looksLikePhone(searchTerm)) {
+        await phoneLib.ensurePhone();
+        const phone = phoneLib.normPhone(searchTerm);
+        if (phone) {
+          phoneResults = await db('users').where({ phone, phone_discoverable: true }).whereNot({ id: userId })
+            .select('id', 'username', 'profilePicture');
+        }
+      }
+    } catch (e) {
+      console.warn('[RECHERCHE] numéro :', e.message);
+    }
+
     // Fusionner les résultats et supprimer les doublons
-    const combinedResults = [...new Map([...searchResults, ...followResults].map(user => [user.id, user])).values()];
+    const combinedResults = [...new Map([...phoneResults, ...searchResults, ...followResults].map(user => [user.id, user])).values()];
 
     console.log('[LOG] Résultats combinés :', combinedResults);
     res.status(200).json(combinedResults);

@@ -28,21 +28,32 @@ const createToken = (user) => {
 // 🔹 INSCRIPTION D'UN UTILISATEUR
 router.post('/register', async (req, res) => {
     try {
-        const { username, email, password, referral_code } = req.body;
+        const { username, password, referral_code } = req.body;
+        const email = String(req.body.email || '').trim().toLowerCase() || null;
+        const phoneLib = require('./phone');
+        const phone = req.body.phone ? phoneLib.normPhone(req.body.phone) : null;
 
-
-        if (!username || !email || !password) {
-            return res.status(400).json({ message: 'Tous les champs sont requis.' });
+        // On s'inscrit avec son e-mail OU son numéro (ou les deux)
+        if (!username || !password || (!email && !phone)) {
+            return res.status(400).json({ message: 'Indique ton nom, ton mot de passe et ton e-mail ou ton numéro.' });
         }
+        if (req.body.phone && !phone) {
+            return res.status(400).json({ message: 'Numéro invalide. Exemple : 07 07 12 34 56' });
+        }
+        if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            return res.status(400).json({ message: 'Adresse e-mail invalide.' });
+        }
+        await phoneLib.ensurePhone();
 
         // Vérifier si l'utilisateur existe déjà
-        const checkUser = await db('users')
-            .where('email', email)
-            .orWhere('username', username)
-            .first();
-            
-        if (checkUser) {
-            return res.status(400).json({ message: 'Cet email ou nom d’utilisateur existe déjà.' });
+        if (await db('users').whereRaw('LOWER(username) = ?', [String(username).trim().toLowerCase()]).first('id')) {
+            return res.status(400).json({ message: 'Ce nom d’utilisateur est déjà pris.' });
+        }
+        if (email && await db('users').whereRaw('LOWER(email) = ?', [email]).first('id')) {
+            return res.status(400).json({ message: 'Cet e-mail a déjà un compte. Connecte-toi.' });
+        }
+        if (phone && await db('users').where({ phone }).first('id')) {
+            return res.status(400).json({ message: 'Ce numéro a déjà un compte. Connecte-toi.' });
         }
          
 
@@ -69,6 +80,7 @@ if (referral_code) {
   .insert({
     username,
     email,
+    phone,
     password: hashedPassword,
     profilePicture: 'https://onvm.org/uploads/default-profile.png',
     bio: '',
@@ -76,7 +88,7 @@ if (referral_code) {
     referral_code: generatedReferralCode,
     referred_by_user_id
   })
-  .returning(['id', 'username', 'email', 'profilePicture', 'referral_code', 'referred_by_user_id']);
+  .returning(['id', 'username', 'email', 'phone', 'profilePicture', 'referral_code', 'referred_by_user_id']);
 
         // Parrainage : date d'arrivée (classement de la semaine) + notif au parrain
         try {
@@ -104,18 +116,29 @@ if (referral_code) {
 // 🔹 CONNEXION D'UN UTILISATEUR
 router.post('/login', async (req, res) => {
     try {
-        const { email, password } = req.body;
+        const { password } = req.body;
+        // Identifiant : e-mail, numéro de téléphone ou nom d'utilisateur
+        const id = String(req.body.identifier || req.body.email || req.body.phone || '').trim();
 
-        if (!email || !password) {
-            return res.status(400).json({ message: 'Email et mot de passe requis.' });
+        if (!id || !password) {
+            return res.status(400).json({ message: 'Identifiant et mot de passe requis.' });
         }
 
-        // Récupérer l'utilisateur
-        // Même message dans les deux cas : on ne révèle pas quels e-mails ont un compte
-        const user = await db('users').whereRaw('LOWER(email) = ?', [String(email).trim().toLowerCase()]).first();
+        const phoneLib = require('./phone');
+        await phoneLib.ensurePhone().catch(() => undefined);
+        let user = null;
+        if (id.includes('@')) {
+            user = await db('users').whereRaw('LOWER(email) = ?', [id.toLowerCase()]).first();
+        } else if (phoneLib.looksLikePhone(id)) {
+            const phone = phoneLib.normPhone(id);
+            user = phone ? await db('users').where({ phone }).first() : null;
+        }
+        if (!user) user = await db('users').whereRaw('LOWER(username) = ?', [id.toLowerCase()]).first();
+
+        // Même message dans tous les cas : on ne révèle pas quels comptes existent
         const isMatch = user ? await bcrypt.compare(password, user.password || '') : false;
         if (!user || !isMatch) {
-            return res.status(400).json({ message: 'E-mail ou mot de passe incorrect.' });
+            return res.status(400).json({ message: 'Identifiant ou mot de passe incorrect.' });
         }
 
         const token = createToken(user);

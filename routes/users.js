@@ -39,7 +39,7 @@ router.get('/search', async (req, res) => {
 
     
 const searchResults = await db('users')
-  .select('id', 'username', 'email', 'profilePicture')
+  .select('id', 'username', 'profilePicture')
   .where('username', 'ILIKE', `%${query}%`);
 
 
@@ -282,6 +282,17 @@ router.get('/:id', async (req, res) => {
       reset_password_token,
       ...publicUser
     } = user;
+    // E-mail et numéro : seulement pour le titulaire du compte
+    let viewer = null;
+    try {
+      const raw = (req.header('Authorization') || '').replace(/^Bearer\s+/i, '');
+      viewer = Number(require('jsonwebtoken').verify(raw, process.env.JWT_SECRET)?.id) || null;
+    } catch { viewer = null; }
+    if (Number(viewer) !== Number(user.id)) {
+      delete publicUser.email;
+      delete publicUser.phone;
+      delete publicUser.phone_discoverable;
+    }
     res.status(200).json(publicUser);
   } catch (err) {
     console.error("[ERREUR] Erreur lors de la récupération de l'utilisateur :", err);
