@@ -266,6 +266,7 @@ module.exports = function installMoments(app, db, push) {
         .ignore()
         .returning('*');
       if (!post) return res.status(409).json({ error: 'Tu as déjà posté ton moment aujourd’hui.' });
+      require('./routes/notifPlus').notifyFollowers(req.userId, 'friend_moment', 'moment', post.id).catch(() => undefined);
       if (music?.source === 'onvm' && music.id) {
         db('moment_sounds').where({ id: music.id }).increment('uses', 1).catch(() => undefined);
       }

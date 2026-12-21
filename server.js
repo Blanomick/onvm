@@ -273,6 +273,7 @@ app.use('/admin-auth', require('./routes/AdminAuth'));
 app.use('/api/communities', require('./routes/communities'));
 app.use('/api/search', require('./routes/search'));
 app.use('/api/phone', require('./routes/phone'));
+app.use('/api/notif-plus', require('./routes/notifPlus'));
 app.use('/api/wallet', require('./routes/wallet'));
 app.use('/api/live', require('./routes/live')(io));
 app.use('/api/messages', messagesRoutes);

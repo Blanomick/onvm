@@ -33,9 +33,9 @@ router.post('/register', async (req, res) => {
         const phoneLib = require('./phone');
         const phone = req.body.phone ? phoneLib.normPhone(req.body.phone) : null;
 
-        // On s'inscrit avec son e-mail OU son numéro (ou les deux)
-        if (!username || !password || (!email && !phone)) {
-            return res.status(400).json({ message: 'Indique ton nom, ton mot de passe et ton e-mail ou ton numéro.' });
+        // Le numéro est obligatoire (l'e-mail est en plus, au choix)
+        if (!username || !password || !req.body.phone) {
+            return res.status(400).json({ message: 'Indique ton nom, ton numéro de téléphone et ton mot de passe.' });
         }
         if (req.body.phone && !phone) {
             return res.status(400).json({ message: 'Numéro invalide. Exemple : 07 07 12 34 56' });

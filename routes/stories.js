@@ -325,6 +325,18 @@ if (type !== 'text' && !mediaUrl) return res.status(400).json({ error: 'Photo ou
 
     const [newStory] = await db('stories').insert(insertData).returning('*');
 
+    // 💜 Alerte douce aux abonnés (pas pour une story de cercle)
+    if (newStory && insertData.audience !== 'circle' && !insertData.source_group_id) {
+      (async () => {
+        const plus = require('./notifPlus');
+        let only = null;
+        if (insertData.audience === 'close') {
+          only = await db('close_friends').where({ user_id: Number(userId) }).pluck('friend_id').catch(() => []);
+        }
+        await plus.notifyFollowers(Number(userId), 'friend_story', 'story', newStory.id, only);
+      })().catch(() => undefined);
+    }
+
     res.status(201).json(newStory);
   } catch (err) {
     console.error('Erreur lors de la création de la story :', err.message);

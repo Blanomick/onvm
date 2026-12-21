@@ -420,6 +420,14 @@ function describe(row) {
       return { title: 'ONVM', body: `${who} a réagi ${meta.emoji || ''} à ton commentaire`.slice(0, 160), url: '/notifications' };
     case 'reply_comment':
       return { title: 'ONVM', body: `${who} t'a répondu : ${snippet}`.slice(0, 160), url: '/notifications' };
+    case 'friend_story':
+      return { title: `${who} 💜`, body: meta.text || `${who} a posté une story`, url: row.entity_id ? `/story/${row.entity_id}` : '/publication', tag: `story-${row.actor_id}` };
+    case 'friend_moment':
+      return { title: `${who} ✨`, body: meta.text || `${who} a partagé son moment`, url: '/moment', tag: `moment-${row.actor_id}` };
+    case 'friend_back':
+      return { title: `${who} 👋`, body: meta.text || `${who} est de retour sur ONVM`, url: `/profile/${row.actor_id}` };
+    case 'admin':
+      return { title: meta.title || 'ONVM', body: String(meta.text || '').slice(0, 300), url: meta.link || '/', tag: meta.broadcast_id ? `bc-${meta.broadcast_id}` : undefined };
     case 'retweet_publication':
       return { title: 'ONVM', body: `${who} a partagé ta publication`, url: '/notifications' };
     case 'follow':
@@ -477,7 +485,10 @@ async function pollNotifications() {
       counts.forEach((c) => recent.set(Number(c.user_id), Number(c.n)));
     }
 
+    const allowed = await require('./routes/notifPlus').pushFilter(rows);
+
     for (const row of rows) {
+      if (!allowed(row)) continue; // réglages de la personne : type coupé, sourdine, heures calmes
       if (QUIET.includes(row.type)) {
         const seen = recent.get(Number(row.user_id)) || 0;
         recent.set(Number(row.user_id), seen + 1);

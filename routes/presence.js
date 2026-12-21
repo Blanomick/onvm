@@ -29,6 +29,11 @@ router.post('/ping', async (req, res) => {
   try {
     await ensure();
     const away = req.body?.away === true;
+    if (!away) {
+      // Retour après une longue absence : ses amis reçoivent un petit mot
+      const prev = await db('users').where({ id: userId }).first('last_seen_at').catch(() => null);
+      if (prev?.last_seen_at) require('./notifPlus').maybeComeback(userId, prev.last_seen_at);
+    }
     // « away » = l'appli passe en arrière-plan : on le marque hors ligne tout de suite
     await db('users').where({ id: userId }).update({
       last_seen_at: away ? db.raw("NOW() - INTERVAL '2 minutes'") : db.fn.now(),

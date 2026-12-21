@@ -4,7 +4,21 @@ const db = require("../db");
 
 
 // GET: Récupérer les notifications d’un utilisateur
+function viewerOf(req) {
+  const raw = (req.header("Authorization") || "").replace(/^Bearer\s+/i, "");
+  try {
+    return Number(require("jsonwebtoken").verify(raw, process.env.JWT_SECRET)?.id) || null;
+  } catch {
+    return null;
+  }
+}
+
  router.get("/:userId", async (req, res) => {
+  // Chacun ne lit que ses propres notifications
+  const viewer = viewerOf(req);
+  if (!viewer || viewer !== Number(req.params.userId)) {
+    return res.status(401).json({ message: "Reconnecte-toi." });
+  }
   try {
     const notifications = await db("notifications as n")
       .leftJoin("users as actor", "actor.id", "n.actor_id")
@@ -82,6 +96,11 @@ const db = require("../db");
       if (n.type === "wallet_credit" || n.type === "premium_expired") target = "/premium";
       if (n.type === "digest") target = metadata.near ? "/pres-de-moi" : "/notifications";
 
+      if (n.type === "friend_story") target = n.entity_id ? `/story/${n.entity_id}` : "/publication";
+      if (n.type === "friend_moment") target = "/moment";
+      if (n.type === "friend_back") target = `/profile/${n.actor_id}`;
+      if (n.type === "admin") target = metadata.link || "/";
+
       if (n.type === "live") {
         target = metadata.live_id ? `/lives/${metadata.live_id}` : "/lives";
       }
@@ -98,30 +117,16 @@ const db = require("../db");
     });
   }
 });
-// POST: Créer une notification
-router.post("/", async (req, res) => {
-  try {
-    const { userId, type, senderId, content } = req.body;
-    await db.none(
-      "INSERT INTO notifications (user_id, sender_id, type, content, created_at) VALUES ($1, $2, $3, $4, NOW())",
-      [userId, senderId, type, content]
-    );
-    res.status(201).json({ message: "Notification créée" });
-  } catch (error) {
-    console.error("Erreur création notification :", error);
-    res.status(500).json({ error: "Erreur serveur" });
-  }
-});
-
-
 // ✅ PUT: Marquer une notification comme lue
 router.put("/:id/read", async (req, res) => {
   try {
     const { id } = req.params;
 
+    const viewer = viewerOf(req);
+    if (!viewer) return res.status(401).json({ message: "Reconnecte-toi." });
     const updated = await db('notifications')
-      .where({ id })
-     .update({ is_read: true });
+      .where({ id, user_id: viewer })
+      .update({ is_read: true });
 
 
     if (updated === 0) {
