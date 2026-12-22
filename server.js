@@ -281,6 +281,7 @@ app.use('/api/conversations', conversationsRoutes);
 app.use('/api/notifications', notificationsRoutes);
 app.use('/api/voice-notes', voiceNotesRoutes(io));
 app.use('/api/groups', groupRoutes);
+app.use('/api/group-admin', require('./routes/groupAdmin'));
 app.use('/api/share', require('./routes/share'));
 app.use('/api/discover', require('./routes/discover'));
 app.use("/api/safety-reports", createSafetyReportsRouter(db));

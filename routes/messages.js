@@ -194,7 +194,8 @@ async function enrichMessages(messages) {
       edited: Boolean(m.edited_at) && !deleted,
       pinned: Boolean(m.pinned_at) && !deleted,
       reactions: byMessage.get(m.id) || [],
-      metadata: deleted ? null : m.metadata,
+      metadata: deleted ? (m.metadata?.deleted_by_admin ? { deleted_by_admin: true } : null) : m.metadata,
+      deleted_by_admin: deleted && Boolean(m.metadata?.deleted_by_admin),
       votes: m.type === 'poll' ? votesByMessage.get(m.id) || [] : undefined,
       reply_to: reply
         ? {
@@ -253,6 +254,12 @@ function emitUpdate(req, message) {
 }
 
 function actorId(req) {
+  // Le jeton fait foi quand il est là (impossible de se faire passer pour quelqu'un d'autre)
+  try {
+    const raw = (req.header('Authorization') || '').replace(/^Bearer\s+/i, '');
+    const id = raw ? Number(require('jsonwebtoken').verify(raw, process.env.JWT_SECRET)?.id) : null;
+    if (id) return id;
+  } catch { /* jeton invalide : ancienne appli */ }
   return Number(req.body?.user_id || req.body?.userId || req.query?.userId) || null;
 }
 
@@ -355,7 +362,7 @@ async function handleSendMessage(req, res) {
   try {
     const conversationId = req.body.conversation_id ? Number(req.body.conversation_id) : null;
     const groupId = req.body.group_id ? Number(req.body.group_id) : null;
-    const user_id = Number(req.body.user_id || req.body.sender_id);
+    const user_id = actorId(req) || Number(req.body.sender_id) || null;
 
     const type = String(req.body.type || 'text').toLowerCase();
     const voice_url = safeMediaUrl(req.body.voice_url);
@@ -372,6 +379,15 @@ async function handleSendMessage(req, res) {
     }
     if (!(await canAccess({ conversation_id: conversationId, group_id: groupId }, user_id))) {
       return res.status(403).json({ error: 'Tu ne fais pas partie de cette discussion.' });
+    }
+    // 👑 Cercle : sourdine, mode annonce, règles à accepter
+    if (groupId) {
+      const p = await require('./groupAdmin').perm(groupId, user_id).catch(() => null);
+      if (p && !p.canPost) {
+        if (p.mutedUntil) return res.status(403).json({ error: 'Tu es en sourdine dans ce cercle.', muted_until: p.mutedUntil });
+        if (p.needsRules) return res.status(403).json({ error: 'Accepte d’abord les règles du cercle.', needs_rules: true });
+        if (p.announce) return res.status(403).json({ error: 'Seuls les admins peuvent écrire dans ce cercle.', announce: true });
+      }
     }
 
     // Pièce jointe : envoyée directement sur Cloudinary par l'appli (media_url)
@@ -698,8 +714,21 @@ router.delete('/:id', async (req, res) => {
   try {
     await ensureMessageExtras();
     const raw = await db('messages').where({ id: req.params.id }).first();
-    if (!raw || Number(raw.user_id) !== Number(userId)) return res.status(403).json({ error: 'Tu ne peux supprimer que tes messages.' });
-    await db('messages').where({ id: raw.id }).update({ deleted_at: new Date(), pinned_at: null });
+    if (!raw) return res.status(404).json({ error: 'Message introuvable.' });
+    const own = Number(raw.user_id) === Number(userId);
+    let byStaff = false;
+    if (!own && raw.group_id) {
+      const ga = require('./groupAdmin');
+      const p = await ga.perm(raw.group_id, userId).catch(() => ({}));
+      const author = await ga.perm(raw.group_id, raw.user_id).catch(() => ({}));
+      // un modérateur ne supprime pas les messages des admins
+      byStaff = ga.isStaff(p.role) && !(p.role === 'mod' && author.role === 'admin');
+    }
+    if (!own && !byStaff) return res.status(403).json({ error: 'Tu ne peux supprimer que tes messages.' });
+    await db('messages').where({ id: raw.id }).update({
+      deleted_at: new Date(), pinned_at: null,
+      ...(byStaff ? { metadata: JSON.stringify({ deleted_by_admin: true }) } : {}),
+    });
     await db('message_reactions').where({ message_id: raw.id }).del();
     const message = await loadMessage(raw.id);
     emitUpdate(req, message);
@@ -718,6 +747,15 @@ router.post('/:id/pin', async (req, res) => {
     const raw = await db('messages').where({ id: req.params.id }).first();
     if (!(await canAccess(raw, userId))) return res.status(403).json({ error: 'Accès refusé.' });
     if (raw.deleted_at) return res.status(409).json({ error: 'Message supprimé.' });
+    if (raw.group_id) {
+      const ga = require('./groupAdmin');
+      const p = await ga.perm(raw.group_id, userId).catch(() => ({}));
+      if (!ga.isStaff(p.role)) return res.status(403).json({ error: 'Seuls les admins et modérateurs épinglent.' });
+      if (!raw.pinned_at) {
+        const count = await db('messages').where({ group_id: raw.group_id }).whereNotNull('pinned_at').whereNull('deleted_at').count('* as n').first();
+        if (Number(count?.n) >= 3) return res.status(409).json({ error: 'Déjà 3 messages épinglés : désépingle-en un d’abord.' });
+      }
+    }
     await db('messages')
       .where({ id: raw.id })
       .update(raw.pinned_at ? { pinned_at: null, pinned_by: null } : { pinned_at: new Date(), pinned_by: userId });

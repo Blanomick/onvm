@@ -52,7 +52,9 @@ router.post('/:groupId/add-member', async (req, res) => {
     if (!group) return res.status(404).json({ error: 'Cercle introuvable' });
     if (!role) return res.status(403).json({ error: 'Tu ne fais pas partie de ce cercle.' });
     if (group.is_private && role !== 'admin') return res.status(403).json({ error: 'Cercle privé : seuls les admins ajoutent des membres.' });
+    if (await require('./groupAdmin').isBanned(group.id, user_id)) return res.status(403).json({ error: 'Cette personne a été bannie de ce cercle.' });
     await db('group_members').insert({ group_id: group.id, user_id, role: 'member' }).onConflict().ignore();
+    require('./groupAdmin').welcome(req, group.id, user_id);
     await db('group_join_requests').where({ group_id: group.id, user_id }).del().catch(() => {});
     res.json({ success: true });
   } catch (err) {
@@ -151,10 +153,12 @@ router.get('/:groupId/info', async (req, res) => {
     const { group, role } = await roleOf(req.params.groupId, userId);
     if (!group) return res.status(404).json({ error: 'Cercle introuvable' });
     if (!role) return res.status(404).json({ error: 'Cercle introuvable', gone: true });
+    const ga = require('./groupAdmin');
+    const pm = await ga.perm(group.id, userId).catch(() => ({}));
     const members = await db('group_members')
       .join('users', 'group_members.user_id', 'users.id')
       .where('group_members.group_id', group.id)
-      .select('users.id', 'users.username', 'users.profilePicture', 'group_members.role');
+      .select('users.id', 'users.username', 'users.profilePicture', 'group_members.role', 'group_members.muted_until');
     res.json({
       id: group.id,
       name: group.name,
@@ -168,7 +172,18 @@ router.get('/:groupId/info', async (req, res) => {
         ? await db('group_join_requests as r').join('users as u', 'u.id', 'r.user_id').where('r.group_id', group.id)
           .select('u.id', 'u.username', 'u.profilePicture', 'r.created_at').orderBy('r.created_at', 'desc').catch(() => [])
         : [],
-      members: members.map((m) => ({ ...m, role: Number(m.id) === Number(group.created_by) ? 'admin' : m.role || 'member' })),
+      members: members.map((m) => ({
+        ...m,
+        role: Number(m.id) === Number(group.created_by) ? 'admin' : (m.role === 'admin' || m.role === 'mod' ? m.role : 'member'),
+        muted_until: m.muted_until && new Date(m.muted_until) > new Date() ? m.muted_until : null,
+      })),
+      // 👑 Pouvoirs des admins
+      announce_only: Boolean(pm.group?.announce_only),
+      mods_can_post: pm.group?.mods_can_post !== false,
+      rules: pm.rules || [],
+      welcome_enabled: Boolean(pm.group?.welcome_enabled),
+      welcome_text: pm.group?.welcome_text || '',
+      me: { role: pm.role || role, canPost: pm.canPost !== false, mutedUntil: pm.mutedUntil || null, needsRules: Boolean(pm.needsRules) },
     });
   } catch (err) {
     console.error('[ERREUR] Infos cercle :', err.message);
@@ -292,6 +307,9 @@ router.post('/join/:code', async (req, res) => {
     const group = await db('groups').where({ invite_code: String(req.params.code) }).first();
     if (!group) return res.status(404).json({ error: 'Ce lien d’invitation n’est plus valable.' });
     const already = await db('group_members').where({ group_id: group.id, user_id: userId }).first();
+    if (!already && await require('./groupAdmin').isBanned(group.id, userId)) {
+      return res.status(403).json({ error: 'Tu ne peux plus rejoindre ce cercle.' });
+    }
     // 🔒 Cercle privé : une demande, que les admins acceptent ou refusent
     await ensurePrivacy().catch(() => undefined);
     if (!already && Number(group.created_by) !== userId && group.is_private) {
@@ -308,8 +326,8 @@ router.post('/join/:code', async (req, res) => {
     }
     if (!already && Number(group.created_by) !== userId) {
       await db('group_members').insert({ group_id: group.id, user_id: userId, role: 'member' });
-      // Message dans le cercle : « X a rejoint le cercle »
-      try {
+      // Message dans le cercle : bienvenue automatique, sinon « X a rejoint le cercle »
+      if (!(await require('./groupAdmin').welcome(req, group.id, userId))) try {
         const user = await db('users').where({ id: userId }).select('username').first();
         const [row] = await db('messages')
           .insert({
@@ -381,6 +399,7 @@ router.post('/:groupId/requests/:userId', async (req, res) => {
     await db('group_join_requests').where({ id: request.id }).del();
     if (req.body?.approve) {
       await db('group_members').insert({ group_id: group.id, user_id: target, role: 'member' }).onConflict().ignore();
+      require('./groupAdmin').welcome(req, group.id, target);
       await db('notifications').insert({
         user_id: target, actor_id: actor, type: 'group_join_accepted', entity_type: 'group', entity_id: group.id,
         metadata: { group_id: group.id, group_name: group.name },
