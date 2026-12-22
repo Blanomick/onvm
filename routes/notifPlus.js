@@ -123,6 +123,7 @@ const CATEGORY = {
   friend_story: 'stories', friend_moment: 'stories',
   friend_back: 'friends', follow: 'friends', referral_join: 'friends',
   digest: 'digest',
+  photo_piece: 'likes',
 };
 
 // Heure en Côte d'Ivoire = UTC

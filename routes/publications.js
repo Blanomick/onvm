@@ -1140,6 +1140,15 @@ router.post(
 
     const mediaFile = req.files?.media?.[0] || null;
     const audioFile = req.files?.audio?.[0] || null;
+    // Morceau de photo : position dans la photo d'origine (valeurs entre 0 et 1)
+    let piece = null;
+    try {
+      const p = req.body.piece ? JSON.parse(req.body.piece) : null;
+      const n = (v) => Math.min(1, Math.max(0, Number(v) || 0));
+      if (p && typeof p === 'object') {
+        piece = { i: Math.max(0, Math.min(9, Number(p.i) || 0)), x: n(p.x), y: n(p.y), w: n(p.w), h: n(p.h), sticker: Boolean(p.sticker) };
+      }
+    } catch { piece = null; }
 
     if (!userId || (!comment && !mediaFile && !audioFile && !gifUrl)) {
       return res.status(400).json({ message: 'Ajoutez un texte, un média ou un audio.' });
@@ -1161,7 +1170,7 @@ try {
     parent = await db('commentaires').where({ id: parentId, publicationId }).first();
   }
   const [newComment] = await db('commentaires')
-    .insert({ publicationId, userId, comment, media, ...(parent ? { parent_id: parent.id } : {}) })
+    .insert({ publicationId, userId, comment, media, ...(parent ? { parent_id: parent.id } : {}), ...(piece && media ? { piece: JSON.stringify(piece) } : {}) })
     .returning('id');
   commentsPlus.emit(publicationId, 'comments:new', { commentId: newComment.id, userId: Number(userId), parentId: parent?.id || null });
   if (parent && String(parent.userId) !== String(userId)) {
@@ -1180,12 +1189,17 @@ if (ownerId && String(ownerId) !== String(userId)) {
     .insert({
       user_id: ownerId,
       actor_id: userId,
-     type: "comment_publication",
+     type: piece && media ? "photo_piece" : "comment_publication",
 entity_type: "comment",
 entity_id: newComment.id,
 metadata: {
   publication_id: Number(publicationId),
   snippet: (comment || "").slice(0, 120),
+  ...(piece && media ? { text: [
+    'a répondu avec un morceau de ta photo 😂 Va voir ça !',
+    'a découpé un bout de ta photo pour te répondre ✂️',
+    's’est amusé(e) avec ta photo. Viens voir sa réponse 👀',
+  ][Math.floor(Math.random() * 3)] } : {}),
 },
     })
     .onConflict(['type','user_id','actor_id','entity_type','entity_id'])

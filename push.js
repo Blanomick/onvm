@@ -420,6 +420,8 @@ function describe(row) {
       return { title: 'ONVM', body: `${who} a réagi ${meta.emoji || ''} à ton commentaire`.slice(0, 160), url: '/notifications' };
     case 'reply_comment':
       return { title: 'ONVM', body: `${who} t'a répondu : ${snippet}`.slice(0, 160), url: '/notifications' };
+    case 'photo_piece':
+      return { title: `${who} ✂️`, body: `${who} ${meta.text || 'a répondu avec un morceau de ta photo'}`, url: '/notifications' };
     case 'friend_story':
       return { title: `${who} 💜`, body: meta.text || `${who} a posté une story`, url: row.entity_id ? `/story/${row.entity_id}` : '/publication', tag: `story-${row.actor_id}` };
     case 'friend_moment':

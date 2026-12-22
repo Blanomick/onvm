@@ -13,6 +13,10 @@ function ensure() {
   if (!ready) {
     ready = (async () => {
       const cols = await db('commentaires').columnInfo();
+      if (!cols.piece) {
+        // « Répondre avec un morceau de photo » : où se trouve le morceau dans la photo d'origine
+        await db.schema.alterTable('commentaires', (t) => t.jsonb('piece').nullable());
+      }
       if (!cols.parent_id || !cols.pinned) {
         await db.schema.alterTable('commentaires', (t) => {
           if (!cols.parent_id) t.integer('parent_id').nullable().index();

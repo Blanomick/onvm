@@ -67,6 +67,7 @@ function viewerOf(req) {
         [
           "like_publication",
           "comment_publication",
+          "photo_piece",
           "like_comment",
           "react_comment",
           "reply_comment",
