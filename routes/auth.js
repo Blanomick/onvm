@@ -129,6 +129,16 @@ router.post('/login', async (req, res) => {
         let user = null;
         if (id.includes('@')) {
             user = await db('users').whereRaw('LOWER(email) = ?', [id.toLowerCase()]).first();
+            if (!user) {
+                // Ancienne appli (champ « e-mail » obligatoire) : « 0707123456@onvm.ci » ou
+                // « pseudo@onvm.ci » permet de se connecter avec son numéro ou son pseudo
+                const local = id.split('@')[0].trim();
+                if (phoneLib.looksLikePhone(local)) {
+                    const phone = phoneLib.normPhone(local);
+                    user = phone ? await db('users').where({ phone }).first() : null;
+                }
+                if (!user && local) user = await db('users').whereRaw('LOWER(username) = ?', [local.toLowerCase()]).first();
+            }
         } else if (phoneLib.looksLikePhone(id)) {
             const phone = phoneLib.normPhone(id);
             user = phone ? await db('users').where({ phone }).first() : null;
