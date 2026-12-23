@@ -75,6 +75,7 @@ function ensureReads() {
 
 // Compte les non lus de chaque discussion (les discussions jamais suivies
 // commencent à zéro, pour ne pas afficher tout l'historique comme « nouveau »)
+const { visibleTo } = require('./groupAdmin');
 async function unreadCounts(userId, chats) {
   await ensureReads();
   const reads = await db('chat_reads').where({ user_id: userId }).select('chat_key', 'read_at');
@@ -88,7 +89,7 @@ async function unreadCounts(userId, chats) {
         counts[key] = 0;
         return;
       }
-      const row = await db('messages')
+      const row = await visibleTo(db('messages'), userId)
         .where(column, id)
         .whereNot('user_id', userId)
         .whereNull('deleted_at')
@@ -311,7 +312,7 @@ router.get('/:userId', async (req, res) => {
       .select('g.*');
 
     for (const group of groups) {
-      const lastMessage = await db('messages')
+      const lastMessage = await visibleTo(db('messages'), userId)
         .where('group_id', group.id)
         .orderBy('created_at', 'desc')
         .orderBy('id', 'desc')

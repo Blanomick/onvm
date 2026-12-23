@@ -71,18 +71,35 @@ async function perm(groupId, userId) {
 
 const isStaff = (role) => role === 'admin' || role === 'mod';
 
-async function systemMessage(req, group, userId, content) {
+async function systemMessage(req, group, userId, content, onlyFor = null) {
   try {
     const [row] = await db('messages')
-      .insert({ group_id: group.id, user_id: userId, type: 'text', content, created_at: new Date(), metadata: JSON.stringify({ kind: 'system' }) })
+      .insert({ group_id: group.id, user_id: userId, type: 'text', content, created_at: new Date(), metadata: JSON.stringify({ kind: 'system', ...(onlyFor ? { only_for: Number(onlyFor), welcome: true } : {}) }) })
       .returning(['id', 'group_id', 'user_id', 'type', 'content', 'created_at', 'metadata']);
-    req.io?.to(`chat:group_${group.id}`).emit('chat:message', { ...row, sender_id: userId, reactions: [] });
+    const payload = { ...row, sender_id: userId, reactions: [] };
+    const room = req.io?.to(`chat:group_${group.id}`);
+    if (!onlyFor) room?.emit('chat:message', payload);
+    else {
+      // Message personnel : seulement les appareils de la personne concernée
+      const sockets = (await req.io?.in(`chat:group_${group.id}`).fetchSockets()) || [];
+      sockets.filter((sk) => Number(sk.data?.userId) === Number(onlyFor)).forEach((sk) => sk.emit('chat:message', payload));
+    }
   } catch (e) {
     console.warn('[cercle] message système :', e.message);
   }
 }
 
-// 👋 Message de bienvenue automatique
+// Un message personnel (bienvenue) n'est visible que par la personne concernée.
+// Les anciens messages de bienvenue, envoyés à tout le cercle, sont masqués.
+function visibleTo(query, userId) {
+  return query.whereRaw(
+    `(messages.metadata->>'only_for' IS NULL OR messages.metadata->>'only_for' = ?)
+     AND NOT (COALESCE(messages.metadata->>'kind', '') = 'system' AND messages.metadata->>'only_for' IS NULL AND COALESCE(messages.content, '') LIKE '👋 %')`,
+    [String(Number(userId) || 0)]
+  );
+}
+
+// 👋 Message de bienvenue automatique (vu seulement par le nouveau membre)
 async function welcome(req, groupId, userId) {
   try {
     await ensureAdmin();
@@ -90,7 +107,7 @@ async function welcome(req, groupId, userId) {
     if (!group?.welcome_enabled) return false;
     const u = await db('users').where({ id: userId }).first('username');
     const text = String(group.welcome_text || 'Bienvenue {prénom} dans le cercle 💜').replace(/\{pr[ée]nom\}/gi, u?.username || 'toi');
-    await systemMessage(req, group, Number(group.created_by) || userId, `👋 ${text}`);
+    await systemMessage(req, group, Number(group.created_by) || userId, `👋 ${text}`, userId);
     return true;
   } catch {
     return false;
@@ -240,6 +257,7 @@ router.post('/:groupId/accept-rules', async (req, res) => {
 
 module.exports = router;
 module.exports.perm = perm;
+module.exports.visibleTo = visibleTo;
 module.exports.welcome = welcome;
 module.exports.isBanned = isBanned;
 module.exports.isStaff = isStaff;

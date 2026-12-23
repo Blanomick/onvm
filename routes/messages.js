@@ -603,7 +603,7 @@ router.get('/library', async (req, res) => {
     if (!(await canAccess({ conversation_id: conversationId, group_id: groupId }, userId))) {
       return res.status(403).json({ error: 'Accès refusé.' });
     }
-    const rows = await db('messages')
+    const rows = await require('./groupAdmin').visibleTo(db('messages'), userId)
       .select(MESSAGE_FIELDS)
       .where(conversationId ? { conversation_id: conversationId } : { group_id: groupId })
       .whereNull('deleted_at')
@@ -838,8 +838,7 @@ router.get('/group/:groupId', async (req, res) => {
 
     await ensureMessageExtras().catch(() => undefined);
     const messages = await enrichMessages(
-      await db('messages')
-        .where({ group_id: groupId })
+      await require('./groupAdmin').visibleTo(db('messages').where({ group_id: groupId }), viewerId)
         .orderBy('created_at', 'asc')
         .select(MESSAGE_FIELDS)
     );
