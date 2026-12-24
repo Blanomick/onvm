@@ -367,7 +367,7 @@ async function handleSendMessage(req, res) {
     const type = String(req.body.type || 'text').toLowerCase();
     const voice_url = safeMediaUrl(req.body.voice_url);
     const duration = req.body.duration ? Number(req.body.duration) : null;
-    const content = String(req.body.content || '').trim().slice(0, 4000);
+    const content = String(req.body.content || '').trim().slice(0, 16000);
     const replyToId = Number(req.body.reply_to_id) || null;
     await ensureMessageExtras().catch(() => undefined);
 
@@ -698,7 +698,7 @@ router.put('/:id', async (req, res) => {
     if (Date.now() - new Date(raw.created_at).getTime() > EDIT_WINDOW_MS) {
       return res.status(409).json({ error: 'Plus de 15 minutes : ce message ne peut plus être modifié.' });
     }
-    await db('messages').where({ id: raw.id }).update({ content: content.slice(0, 4000), edited_at: new Date() });
+    await db('messages').where({ id: raw.id }).update({ content: content.slice(0, 16000), edited_at: new Date() });
     const message = await loadMessage(raw.id);
     emitUpdate(req, message);
     res.json(message);
