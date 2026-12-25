@@ -37,6 +37,9 @@ router.post('/register', async (req, res) => {
         if (!username || !password || !req.body.phone) {
             return res.status(400).json({ message: 'Indique ton nom, ton numéro de téléphone et ton mot de passe.' });
         }
+        if (String(username).includes('@')) {
+            return res.status(400).json({ message: 'Choisis un nom, pas ton adresse e-mail. Exemple : Koffi Yao' });
+        }
         if (req.body.phone && !phone) {
             return res.status(400).json({ message: 'Numéro invalide. Exemple : 07 07 12 34 56' });
         }
@@ -194,6 +197,33 @@ router.post('/refresh', verifyToken, async (req, res) => {
         res.json({ token: createToken(user), user });
     } catch (error) {
         console.error('[AUTH] Renouvellement :', error.message);
+        res.status(500).json({ message: 'Erreur serveur.' });
+    }
+});
+
+// 🔹 CHANGER SON NOM (comptes créés avec l'e-mail comme nom, ou simple changement)
+router.put('/username', verifyToken, async (req, res) => {
+    try {
+        const name = String(req.body?.username || '').trim().replace(/\s+/g, ' ');
+        if (name.length < 2 || name.length > 30) {
+            return res.status(400).json({ message: 'Ton nom doit faire entre 2 et 30 caractères.' });
+        }
+        if (name.includes('@') || !/^[\p{L}\p{N} _.'’-]+$/u.test(name)) {
+            return res.status(400).json({ message: 'Utilise seulement des lettres, des chiffres et des espaces.' });
+        }
+        const taken = await db('users')
+            .whereRaw('LOWER(username) = ?', [name.toLowerCase()])
+            .whereNot({ id: req.user.id })
+            .first('id');
+        if (taken) return res.status(400).json({ message: 'Ce nom est déjà pris. Ajoute une initiale ou un chiffre.' });
+
+        await db('users').where({ id: req.user.id }).update({ username: name });
+        const user = await db('users').where({ id: req.user.id }).first();
+        if (!user) return res.status(404).json({ message: 'Compte introuvable.' });
+        delete user.password;
+        res.json({ token: createToken(user), user });
+    } catch (error) {
+        console.error('[AUTH] Changement de nom :', error.message);
         res.status(500).json({ message: 'Erreur serveur.' });
     }
 });
