@@ -238,6 +238,13 @@ app.use((req, res, next) => {
 
 // Gestion des fichiers statiques pour les uploads
 
+// Photo de profil par défaut : le dossier uploads est vidé à chaque redémarrage,
+// on la sert donc depuis le projet lui-même
+app.get('/uploads/default-profile.png', (req, res) => {
+  res.set('Access-Control-Allow-Origin', '*');
+  res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.sendFile(path.join(__dirname, 'assets', 'default-profile.png'), { maxAge: '7d' });
+});
 app.use('/uploads', express.static(path.join(__dirname, 'uploads'), {
   setHeaders: (res) => {
     res.set('Cache-Control', 'no-store'); // Désactive le cache
