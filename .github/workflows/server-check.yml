@@ -9,7 +9,7 @@ jobs:
         shell: bash {0}
         run: |
           S=https://onvm-z085.onrender.com
-          for p in /api/calls/relay-status / /api/ota/latest "/api/publications?limit=1" /api/nouchi; do
+          for p in /api/calls/relay-status / /api/ota/latest "/api/publications?limit=1" /api/nouchi /uploads/default-profile.png; do
             echo "=== $p"
             rm -f /tmp/out /tmp/h
             curl -s -m 120 -D /tmp/h -o /tmp/out -w "HTTP %{http_code} en %{time_total}s\n" "$S$p"
