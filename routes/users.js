@@ -10,6 +10,31 @@ const app = express();
 
 const db = require('../db'); // Importer la connexion à la base de données
 
+// Identifiant du compte connecté (jeton), ou null
+function tokenUserId(req) {
+  const token = (req.header('Authorization') || '').replace(/^Bearer\s+/i, '');
+  if (!token) return null;
+  try {
+    return require('jsonwebtoken').verify(token, process.env.JWT_SECRET)?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+// Refuse si la personne n'agit pas pour son propre compte
+function denyUnlessSelf(req, res, ownerId) {
+  const me = tokenUserId(req);
+  if (!me) {
+    res.status(401).json({ message: 'Ta session a expiré. Reconnecte-toi.' });
+    return true;
+  }
+  if (String(me) !== String(ownerId)) {
+    res.status(403).json({ message: 'Action non autorisée pour ce compte.' });
+    return true;
+  }
+  return false;
+}
+
 
 
 router.get('/', async (req, res) => {
@@ -182,10 +207,16 @@ router.get('/:id/is-following', async (req, res) => {
 
 router.put('/:id/bio', async (req, res) => {
   const userId = req.params.id;
-  const newBio = req.body.bio;
+  const newBio = typeof req.body?.bio === 'string' ? req.body.bio : '';
 
-  if (!newBio || newBio.trim() === '') {
+  // Seul le propriétaire du compte peut changer sa bio
+  if (denyUnlessSelf(req, res, userId)) return;
+
+  if (newBio.trim() === '') {
     return res.status(400).json({ message: 'La biographie ne peut pas être vide.' });
+  }
+  if (newBio.length > 2000) {
+    return res.status(400).json({ message: 'Ta bio est trop longue (2 000 caractères maximum).' });
   }
 
   try {
@@ -209,6 +240,7 @@ router.post('/follow', async (req, res) => {
     console.warn('[AVERTISSEMENT] Données manquantes pour suivre un utilisateur.');
     return res.status(400).json({ message: 'Les champs followerId et followingId sont requis.' });
   }
+  if (denyUnlessSelf(req, res, followerId)) return;
 
   try {
     const existingFollow = await db('follows')
@@ -524,6 +556,7 @@ ORDER BY p.created_at DESC
 // ✅ Route DELETE pour supprimer un retweet avec Knex
 router.delete('/retweets/:publicationId/:userId', async (req, res) => {
   const { publicationId, userId } = req.params;
+  if (denyUnlessSelf(req, res, userId)) return;
 
   try {
     const deleted = await db('retweets')
@@ -570,6 +603,7 @@ router.post('/unfollow', async (req, res) => {
   if (!followerId || !followingId) {
     return res.status(400).json({ message: 'Les champs followerId et followingId sont requis.' });
   }
+  if (denyUnlessSelf(req, res, followerId)) return;
 
   try {
     await db('follows').where({ followerId: followerId, followingId: followingId }).del();
