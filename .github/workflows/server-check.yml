@@ -5,15 +5,21 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - name: Tester le serveur ONVM
-        shell: bash {0}
+      - uses: actions/checkout@v4
+      - shell: bash {0}
         run: |
-          S=https://onvm-z085.onrender.com
-          for p in /api/calls/relay-status / /api/ota/latest "/api/publications?limit=1" /api/nouchi /uploads/default-profile.png; do
-            echo "=== $p"
-            rm -f /tmp/out /tmp/h
-            curl -s -m 120 -D /tmp/h -o /tmp/out -w "HTTP %{http_code} en %{time_total}s\n" "$S$p"
-            grep -i "^HTTP\|x-render\|rndr-id" /tmp/h 2>/dev/null
-            head -c 300 /tmp/out 2>/dev/null; echo
-          done
-          echo "=== DNS"; getent hosts onvm-z085.onrender.com
+          cat > t.js <<'JS'
+          const b=require('./utils/brandMedia');
+          const demo={sign:'cloudinary_icon_white',end:'sample'};
+          console.log('https://res.cloudinary.com/demo/video/upload/'+b.videoTransform({width:1920,height:1080,duration:13,start:2,length:8,name:'Kinané k',...demo}).raw+'/dog.mp4');
+          console.log('https://res.cloudinary.com/demo/image/upload/'+b.imageTransform({width:864,height:576,name:'Kinané k',...demo}).raw+'/sample.jpg');
+          JS
+          node t.js > urls; cat urls
+          V=$(sed -n 1p urls); I=$(sed -n 2p urls)
+          curl -sg -m 200 -D h -o v.mp4 -w "VIDEO %{http_code} %{size_download} %{time_total}\n" "$V"; grep -i "x-cld-error" h
+          curl -sg -m 60 -D h2 -o i.jpg -w "IMAGE %{http_code} %{size_download}\n" "$I"; grep -i "x-cld-error" h2
+          sudo apt-get install -y -q ffmpeg >/dev/null 2>&1
+          ffprobe -v error -show_entries stream=codec_type,width,height,duration -of csv v.mp4
+          ffmpeg -v error -y -i v.mp4 -vf "fps=1,scale=240:-2,tile=4x3" -frames:v 1 -q:v 6 s.jpg
+          echo "B64S $(base64 -w0 s.jpg)"
+          ffmpeg -v error -y -i i.jpg -vf scale=420:-2 -q:v 6 i2.jpg; echo "B64I $(base64 -w0 i2.jpg)"
