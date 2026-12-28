@@ -141,7 +141,7 @@ const smooth = (t) => t * t * (3 - 2 * t);
 const clamp01 = (t) => Math.min(1, Math.max(0, t));
 
 function shadowOf(s, k) {
-  const r = Math.max(1, Math.round(2.4 * k));
+  const r = Math.max(1, Math.round(3 * k));
   const pad = r * 2;
   const w = s.w + pad * 2; const h = s.h + pad * 2;
   let a = new Float32Array(w * h);
@@ -175,7 +175,7 @@ function drawLogo(cv, place, seen, strength = 1) {
       const su = u - sh.pad; const sv = v - sh.pad;
       const inside = su >= 0 && sv >= 0 && su < s.w && sv < s.h;
       const w = inside ? s.a[sv * s.w + su] / 255 : 0;
-      const d = sh.a[v * sh.w + u] * 0.62;
+      const d = Math.min(0.72, sh.a[v * sh.w + u] * 1.25);
       if (w < 0.02 && d < 0.03) continue;
       if (!seen(su, sv)) continue;
       const c = shade(w * strength, d * strength);
@@ -248,8 +248,8 @@ function makeMove(from, to, k, W, seed) {
       const X = Math.round(x); const Y = Math.round(y);
       const size = Math.max(1, Math.round(g.size * k));
       for (let j = 0; j < size; j += 1) for (let i = 0; i < size; i += 1) cv.put(X + i, Y + j, g.tint, alpha);
-      cv.put(X + size, Y + size, 3, alpha * 0.35);
-      cv.put(X, Y + size, 3, alpha * 0.3);
+      cv.put(X + size, Y + size, 3, alpha * 0.6);
+      cv.put(X, Y + size, 3, alpha * 0.5);
     }
   };
 }
