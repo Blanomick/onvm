@@ -324,7 +324,7 @@ function cloudinaryId(url) {
 
 const jobs = new Map(); // clé → { url, kind, seconds, at, ready }
 async function brandedMedia(pub, author, index, start, length) {
-  const list = pubs().parseMedia(pub).filter((m) => m?.url && !/audio/i.test(m.kind || ''));
+  const list = shareable(pub).filter((m) => cloudinaryId(m.url));
   const item = list[Math.min(Math.max(0, index), Math.max(0, list.length - 1))];
   const asset = item && cloudinaryId(item.url);
   if (!asset) return { error: 'Ce média ne peut pas être partagé en statut.' };
@@ -360,26 +360,38 @@ async function brandedMedia(pub, author, index, start, length) {
   return job;
 }
 
+// Pourquoi ce partage serait refusé (null = permis)
+async function shareRefusal(pub, viewer, target) {
+  const author = Number(pub.userId);
+  if (author === viewer) return null;
+  if ((await archivedIds()).includes(Number(pub.id))) return 'Publication introuvable.';
+  const prefs = await sharePrefs(author);
+  if (pub.allow_download === false || !prefs[target]) return 'Le créateur ne permet pas ce partage.';
+  if (await require('./premium').isPremium(author)) return 'Les contenus Premium ne peuvent pas sortir d’ONVM.';
+  return null;
+}
+const shareable = (pub) => pubs().parseMedia(pub).filter((m) => m?.url && !/audio/i.test(m.kind || ''));
+
+// Ce que la feuille de partage peut proposer
+router.get('/share-info/:id', route(true, async (req, res) => {
+  const pub = await db('publications').where({ id: Number(req.params.id) || 0 }).first();
+  if (!pub) return res.status(404).json({ error: 'Publication introuvable.' });
+  const [status, gallery] = [await shareRefusal(pub, req.me, 'status'), await shareRefusal(pub, req.me, 'gallery')];
+  const user = await db('users').where({ id: pub.userId }).first('username');
+  const media = status && gallery ? [] : shareable(pub).filter((m) => cloudinaryId(m.url))
+    .map((m) => ({ url: m.url, mp4Url: m.mp4Url || null, kind: cloudinaryId(m.url).type }));
+  return res.json({ status: !status, gallery: !gallery, media, username: user?.username || 'ONVM' });
+}));
+
 // Prépare le fichier signé ONVM. L'appli rappelle cette route jusqu'à « ready ».
 router.post('/status/:id', route(true, async (req, res) => {
   const pub = await db('publications').where({ id: Number(req.params.id) || 0 }).first();
   if (!pub) return res.status(404).json({ error: 'Publication introuvable.' });
-  const author = Number(pub.userId);
-  const own = author === req.me;
-  const gallery = req.body?.target === 'gallery';
-  if (!own) {
-    if ((await archivedIds()).includes(Number(pub.id))) return res.status(404).json({ error: 'Publication introuvable.' });
-    const prefs = await sharePrefs(author);
-    if (pub.allow_download === false || !prefs[gallery ? 'gallery' : 'status']) {
-      return res.status(403).json({ error: 'Le créateur ne permet pas ce partage.', blocked: true });
-    }
-    if (await require('./premium').isPremium(author)) {
-      return res.status(403).json({ error: 'Les contenus Premium ne peuvent pas sortir d’ONVM.', blocked: true });
-    }
-  }
+  const refusal = await shareRefusal(pub, req.me, req.body?.target === 'gallery' ? 'gallery' : 'status');
+  if (refusal) return res.status(403).json({ error: refusal, blocked: true });
   const start = Math.max(0, Math.round((Number(req.body?.start) || 0) * 10) / 10);
   const length = Math.max(0, Math.round((Number(req.body?.length) || 0) * 10) / 10);
-  const user = await db('users').where({ id: author }).first('username');
+  const user = await db('users').where({ id: pub.userId }).first('username');
   const job = await brandedMedia(pub, { username: user?.username }, Number(req.body?.index) || 0, start, length);
   if (job.error) return res.status(409).json({ error: job.error });
   return res.json({ ready: job.ready, url: job.ready ? job.url : null, kind: job.kind, seconds: job.seconds });

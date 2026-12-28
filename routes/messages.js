@@ -541,6 +541,10 @@ router.get('/file', async (req, res) => {
     const url = new URL(String(req.query.u || ''));
     const download = req.query.dl === '1';
     const name = String(req.query.name || '') || decodeURIComponent(url.pathname.split('/').pop() || 'document');
+    // Photo ou vidéo signée ONVM (logo incrusté) : le fichier est déjà prêt
+    if (download && url.hostname === 'res.cloudinary.com' && url.pathname.includes('/l_onvm_brand:')) {
+      return await streamDownload(res, url.toString(), name);
+    }
     const cloud = process.env.CLOUDINARY_CLOUD_NAME;
     const match = url.hostname === 'res.cloudinary.com'
       ? url.pathname.match(new RegExp(`^/${cloud}/(raw|image|video)/upload/(?:v\\d+/)?(.+)$`))
