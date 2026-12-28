@@ -520,6 +520,7 @@ router.put('/:id/profile-picture', (req, res, next) => {
 router.get('/:id/publications', async (req, res) => {
   try {
     const userId = req.params.id;
+    const archived = new Set(await require('../utils/postFlags').archivedIds());
 
     if (!userId) {
       return res.status(400).json({ message: "L'ID de l'utilisateur est requis." });
@@ -543,7 +544,7 @@ ORDER BY p.created_at DESC
         throw err;
       });
 
-    res.status(200).json({ publications });
+    res.status(200).json({ publications: publications.filter((p) => !archived.has(p.id)) });
   } catch (error) {
     console.error('[ERREUR] Erreur interne du serveur lors de la récupération des publications :', error);
     res.status(500).json({ message: 'Erreur interne du serveur.' });
@@ -755,6 +756,7 @@ router.get('/:id/retweets', async (req, res) => {
 )
 
       .where('retweets.userId', id)
+      .whereNotIn('publications.id', await require('../utils/postFlags').archivedIds())
       .orderBy('retweets.created_at', 'desc');
 
     res.status(200).json(retweets);

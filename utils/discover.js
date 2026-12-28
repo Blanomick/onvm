@@ -91,6 +91,9 @@ async function trends(limit = 20) {
       .limit(3000);
   }
 
+  const archived = new Set(await require('./postFlags').archivedIds());
+  rows = rows.filter((row) => !archived.has(Number(row.id)));
+
   const counts = new Map();
   const now = Date.now();
   for (const row of rows) {

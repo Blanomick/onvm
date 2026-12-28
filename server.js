@@ -261,6 +261,7 @@ app.use((req, res, next) => {
 // Routes principales
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/publications', require('./routes/publications'));
+app.use('/api/profile-plus', require('./routes/profilePlus'));
 app.use('/api/lang', require('./routes/lang'));
 app.use('/api/translate', require('./routes/translate'));
 app.use('/api/presence', require('./routes/presence'));

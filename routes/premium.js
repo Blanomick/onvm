@@ -305,6 +305,9 @@ router.post('/download', async (req, res) => {
     // le média doit appartenir à la publication
     const raw = typeof pub.media === 'string' ? pub.media : JSON.stringify(pub.media || '');
     if (!raw.includes(mediaUrl.split('?')[0].split('/').pop())) return res.status(400).json({ error: 'Ce média n’appartient pas à la publication.' });
+    if (!own && !(await require('../utils/postFlags').sharePrefs(author)).gallery) {
+      return res.status(403).json({ error: 'Le créateur a désactivé le téléchargement.', blocked: true });
+    }
     if (!own && pub.allow_download === false) return res.status(403).json({ error: 'Le créateur a désactivé le téléchargement.', blocked: true });
 
     const map = await premiumMap([author, userId]);

@@ -115,6 +115,8 @@ async function loadPublication(req, id) {
     .where('publications.id', id)
     .first();
   if (!publication) return null;
+  // Publication archivée par son auteur : le lien ne l'affiche plus
+  if ((await require('../utils/postFlags').archivedIds()).includes(Number(publication.id))) return null;
 
   const media = normalizeMedia(req, publication);
   const [likes, comments] = await Promise.all([

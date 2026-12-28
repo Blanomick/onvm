@@ -6,6 +6,7 @@ const path = require('path');
 const fs = require('fs');
 
 const router = express.Router();
+const { archivedIds } = require('../utils/postFlags');
 
 
 const cloudinary = require('cloudinary').v2;
@@ -375,6 +376,7 @@ router.delete('/:publicationId/save', async (req, res) => {
   try {
     await ensureVideoExtras();
     await db('video_saves').where({ user_id: userId, publication_id: publicationId }).del();
+    await require('./profilePlus').removeFromCollections(userId, publicationId);
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ message: 'Action impossible.' });
@@ -415,6 +417,7 @@ router.get('/videos', async (req, res) => {
       return res.json({ items: [], nextCursor: null, tab, empty: 'commune' });
     }
 
+    const hiddenByAuthor = await archivedIds();
     const collected = [];
     let cursor = before;
     let scanned = 0;
@@ -436,6 +439,7 @@ router.get('/videos', async (req, res) => {
         )
         .leftJoin('users', 'publications.userId', 'users.id')
         .whereNotNull('publications.media')
+        .whereNotIn('publications.id', hiddenByAuthor)
         .orderBy('publications.id', 'desc')
         .limit(50);
       if (cursor) q.where('publications.id', '<', cursor);
@@ -773,6 +777,7 @@ router.get('/saved', async (req, res) => {
       .join('publications', 'video_saves.publication_id', 'publications.id')
       .leftJoin('users', 'publications.userId', 'users.id')
       .where('video_saves.user_id', userId)
+      .whereNotIn('publications.id', await archivedIds())
       .orderBy('video_saves.created_at', 'desc')
       .limit(200)
       .select(
@@ -782,6 +787,7 @@ router.get('/saved', async (req, res) => {
         'publications.media',
         'publications.mediatype',
         'publications.created_at',
+        'publications.allow_download',
         'users.username',
         'users.profilePicture'
       );
@@ -814,10 +820,12 @@ router.get('/', async (req, res) => {
         'publications.media',
         'publications.mediatype',
         'publications.created_at',
+        'publications.allow_download',
         'users.username',
         'users.profilePicture'
       )
       .leftJoin('users', 'publications.userId', 'users.id')
+      .whereNotIn('publications.id', await archivedIds())
       .orderBy('publications.created_at', 'desc');
 
     if (feed === 'following') {
@@ -1101,6 +1109,9 @@ router.delete('/:publicationId', async (req, res) => {
           .andWhere({ entity_id: publicationId })
           .del()
       );
+      for (const table of ['post_flags', 'post_views', 'video_saves', 'save_collection_items']) {
+        await safe(() => trx(table).where({ publication_id: publicationId }).del());
+      }
       await trx('publications').where({ id: publicationId }).del();
     });
 
@@ -1226,3 +1237,5 @@ metadata: {
 
 
 module.exports = router;
+module.exports.hydratePublications = hydratePublications;
+module.exports.parseMedia = parseMedia;
