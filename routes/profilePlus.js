@@ -385,15 +385,6 @@ router.post('/status/:id', route(true, async (req, res) => {
   return res.json({ ready: job.ready, url: job.ready ? job.url : null, kind: job.kind, seconds: job.seconds });
 }));
 
-router.get('/essai-63a00719bb94e074ff133c25', route(false, async (req, res) => {
-  const u = await db('users').where({ username: 'kinane' }).orderBy('id').first('id', 'username');
-  const rows = await db('publications').where({ userId: u.id }).whereNotNull('media').orderBy('id', 'desc').limit(40);
-  const isV = (p) => /video/.test(JSON.stringify(pubs().parseMedia(p)[0] || {}));
-  const pub = rows.find((p) => isV(p) === (req.query.k !== 'image'));
-  if (!pub) return res.json({ error: 'aucun', n: rows.length });
-  return res.json(await brandedMedia(pub, u, 0, 0, Number(req.query.len) || 0));
-}));
-
 module.exports = router;
 module.exports.removeFromCollections = removeFromCollections;
 module.exports.brandedMedia = brandedMedia;

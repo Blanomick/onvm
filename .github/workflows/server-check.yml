@@ -5,15 +5,15 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - shell: bash {0}
+      - name: Tester le serveur ONVM
+        shell: bash {0}
         run: |
           S=https://onvm-z085.onrender.com
-          for i in $(seq 30); do curl -s -m 60 -o o "$S/api/profile-plus/essai-63a00719bb94e074ff133c25?k=image"; head -c 300 o | grep -q '"url"\|"error"' && ! grep -q "Cannot GET" o && break; sleep 10; done
-          echo "OUT image $(cat o)"; I=$(jq -r .url o)
-          for i in $(seq 50); do curl -s -m 100 -o o "$S/api/profile-plus/essai-63a00719bb94e074ff133c25?len=16"; [ "$(jq -r .ready o)" = true ] && break; grep -q error o && break; sleep 5; done
-          echo "OUT video apres $i essais $(cat o)"; V=$(jq -r .url o)
-          curl -sg -o v.mp4 -w "VIDEO %{http_code} %{size_download} %{content_type}\n" "$V"; curl -sg -o i.jpg -w "IMAGE %{http_code} %{size_download}\n" "$I"
-          sudo apt-get install -y -q ffmpeg >/dev/null 2>&1
-          ffprobe -v error -show_entries stream=codec_type,width,height,duration -of csv v.mp4
-          ffmpeg -v error -y -i v.mp4 -vf "fps=1/3,scale=200:-2,tile=6x1" -frames:v 1 -q:v 6 s.jpg; echo "B64S $(base64 -w0 s.jpg)"
-          ffmpeg -v error -y -i i.jpg -vf scale=420:-2 -q:v 6 i2.jpg; echo "B64I $(base64 -w0 i2.jpg)"
+          for p in /api/calls/relay-status / /api/ota/latest "/api/publications?limit=1" /api/nouchi /uploads/default-profile.png; do
+            echo "=== $p"
+            rm -f /tmp/out /tmp/h
+            curl -s -m 120 -D /tmp/h -o /tmp/out -w "HTTP %{http_code} en %{time_total}s\n" "$S$p"
+            grep -i "^HTTP\|x-render\|rndr-id" /tmp/h 2>/dev/null
+            head -c 300 /tmp/out 2>/dev/null; echo
+          done
+          echo "=== DNS"; getent hosts onvm-z085.onrender.com
