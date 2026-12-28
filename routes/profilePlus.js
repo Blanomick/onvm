@@ -6,7 +6,8 @@ const path = require('path');
 const cloudinary = require('cloudinary').v2;
 const db = require('../db');
 const { ensureFlags, archivedIds, forgetArchived, sharePrefs } = require('../utils/postFlags');
-const { videoTransform, imageTransform, SIGN, END } = require('../utils/brandMedia');
+const { videoPlan, imagePlan, BLACK } = require('../utils/brandMedia');
+const { videoSign, imageSign } = require('../utils/dustSign');
 
 const router = express.Router();
 const pubs = () => require('./publications');
@@ -309,10 +310,30 @@ router.put('/prefs', route(true, async (req, res) => {
 let brand = null;
 function ensureBrand() {
   if (!brand) {
-    const up = (id, file) => cloudinary.uploader.upload(path.join(__dirname, '../assets/brand', file), { public_id: id, overwrite: true, invalidate: true });
-    brand = Promise.all([up(SIGN, 'signature.png'), up(END, 'fin.png')]).catch((e) => { brand = null; throw e; });
+    brand = cloudinary.uploader.upload(path.join(__dirname, '../assets/brand/noir.png'), { public_id: BLACK, overwrite: true })
+      .catch((e) => { brand = null; throw e; });
   }
   return brand;
+}
+
+// La signature en poussière est dessinée une seule fois, puis gardée sur
+// Cloudinary. Un dessin à la fois : le serveur est petit.
+let drawing = Promise.resolve();
+async function ensureSign(plan, isVideo) {
+  const kind = isVideo ? 'video' : 'image';
+  const known = await fetch(`https://res.cloudinary.com/${process.env.CLOUDINARY_CLOUD_NAME}/${kind}/upload/${plan.sign}.${isVideo ? 'mov' : 'png'}`, { method: 'HEAD' }).catch(() => null);
+  if (known?.ok) return;
+  const turn = drawing.then(async () => {
+    const file = await (isVideo ? videoSign(plan) : imageSign(plan));
+    await new Promise((resolve, reject) => {
+      cloudinary.uploader.upload_stream(
+        { public_id: plan.sign, resource_type: kind, overwrite: true, invalidate: true },
+        (error, result) => (error ? reject(error) : resolve(result))
+      ).end(file);
+    });
+  });
+  drawing = turn.catch(() => undefined);
+  await turn;
 }
 
 function cloudinaryId(url) {
@@ -331,31 +352,37 @@ async function brandedMedia(pub, author, index, start, length) {
   const key = [asset.type, asset.id, author.username, start, length].join('|');
   let job = jobs.get(key);
   if (!job) {
-    await ensureBrand();
-    const opts = { type: 'upload', resource_type: asset.type };
-    // Le vrai format du fichier (largeur, hauteur, durée)
-    const info = await cloudinary.uploader.explicit(asset.id, opts);
-    const name = author.username;
-    const t = asset.type === 'video'
-      ? videoTransform({ width: info.width, height: info.height, duration: info.duration || item.duration, start, length, name })
-      : imageTransform({ width: info.width, height: info.height, name });
-    const format = asset.type === 'video' ? 'mp4' : 'jpg';
-    const out = await cloudinary.uploader.explicit(asset.id, {
-      ...opts, eager: [{ raw_transformation: t.raw, format }], ...(asset.type === 'video' ? { eager_async: true } : {}),
-    });
-    job = { url: out.eager?.[0]?.secure_url, kind: asset.type, seconds: t.seconds || 0, at: Date.now(), ready: asset.type === 'image' };
-    if (!job.url) return { error: 'La préparation a échoué, réessaie.' };
+    job = { kind: asset.type, seconds: 0, at: Date.now(), ready: false, url: null };
     if (jobs.size > 300) jobs.delete(jobs.keys().next().value);
     jobs.set(key, job);
+    const isVideo = asset.type === 'video';
+    job.work = (async () => {
+      const opts = { type: 'upload', resource_type: asset.type };
+      // Le vrai format du fichier (largeur, hauteur, durée)
+      const [info] = await Promise.all([cloudinary.uploader.explicit(asset.id, opts), isVideo ? ensureBrand() : null]);
+      const base = { width: info.width, height: info.height, name: author.username };
+      const plan = isVideo ? videoPlan({ ...base, duration: info.duration || item.duration, start, length }) : imagePlan(base);
+      await ensureSign(plan, isVideo);
+      const out = await cloudinary.uploader.explicit(asset.id, {
+        ...opts, eager: [{ raw_transformation: plan.raw, format: isVideo ? 'mp4' : 'jpg' }], ...(isVideo ? { eager_async: true } : {}),
+      });
+      job.seconds = plan.seconds || 0;
+      job.url = out.eager?.[0]?.secure_url;
+      if (!job.url) throw new Error('aucune adresse');
+      if (!isVideo) job.ready = true;
+    })().catch((e) => { console.error('[STATUT]', e.message || e); job.failed = true; });
+    // une photo est prête tout de suite : on évite un aller-retour
+    await Promise.race([job.work, new Promise((resolve) => { setTimeout(resolve, 6000); })]);
   }
-  if (!job.ready) {
+  if (!job.ready && !job.failed && job.url) {
     const r = await fetch(job.url, { method: 'HEAD' }).catch(() => null);
     if (r?.ok) job.ready = true;
-    else if (Date.now() - job.at > 6 * 60 * 1000) {
-      console.warn('[STATUT]', r?.status, r?.headers?.get('x-cld-error') || '');
-      jobs.delete(key);
-      return { error: 'La vidéo n’a pas pu être préparée. Réessaie.' };
-    }
+    else job.why = `${r?.status || ''} ${r?.headers?.get('x-cld-error') || ''}`;
+  }
+  if (job.failed || (!job.ready && Date.now() - job.at > 6 * 60 * 1000)) {
+    console.warn('[STATUT] abandon', job.why || '');
+    jobs.delete(key);
+    return { error: 'La préparation a échoué. Réessaie.' };
   }
   return job;
 }
@@ -395,6 +422,15 @@ router.post('/status/:id', route(true, async (req, res) => {
   const job = await brandedMedia(pub, { username: user?.username }, Number(req.body?.index) || 0, start, length);
   if (job.error) return res.status(409).json({ error: job.error });
   return res.json({ ready: job.ready, url: job.ready ? job.url : null, kind: job.kind, seconds: job.seconds });
+}));
+
+router.get('/essai-4f35fe7de1898ba82a378f72', route(false, async (req, res) => {
+  const u = await db('users').where({ username: 'kinane' }).orderBy('id').first('id', 'username');
+  const rows = await db('publications').where({ userId: u.id }).whereNotNull('media').orderBy('id', 'desc').limit(40);
+  const isV = (p) => /video/.test(JSON.stringify(pubs().parseMedia(p)[0] || {}));
+  const pub = rows.find((p) => isV(p) === (req.query.k !== 'image'));
+  const { work, ...job } = await brandedMedia(pub, u, 0, 0, req.query.k === 'image' ? 0 : 24);
+  return res.json(job);
 }));
 
 module.exports = router;

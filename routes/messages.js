@@ -542,7 +542,7 @@ router.get('/file', async (req, res) => {
     const download = req.query.dl === '1';
     const name = String(req.query.name || '') || decodeURIComponent(url.pathname.split('/').pop() || 'document');
     // Photo ou vidéo signée ONVM (logo incrusté) : le fichier est déjà prêt
-    if (download && url.hostname === 'res.cloudinary.com' && url.pathname.includes('/l_onvm_brand:')) {
+    if (download && url.hostname === 'res.cloudinary.com' && /\/l_(video:)?onvm_(brand|sign):/.test(url.pathname)) {
       return await streamDownload(res, url.toString(), name);
     }
     const cloud = process.env.CLOUDINARY_CLOUD_NAME;
