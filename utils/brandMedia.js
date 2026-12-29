@@ -4,8 +4,8 @@ const crypto = require('crypto');
 const { END } = require('./dustSign');
 
 const BLACK = 'onvm_brand/noir';
-const MAX_SECONDS = 88; // + 2 s de fin = 90 s, la limite d'un statut WhatsApp
-const VERSION = 'p2'; // à changer si le dessin de la signature change
+const MAX_SECONDS = 87; // + 3 s de fin = 90 s, la limite d'un statut WhatsApp
+const VERSION = 'p3'; // à changer si le dessin de la signature change
 
 const layer = (id) => id.replace(/\//g, ':');
 const even = (n) => Math.max(2, Math.round(n / 2) * 2);
@@ -35,7 +35,7 @@ function videoPlan({ width, height, duration, start = 0, length, name }) {
   return {
     W, H, seconds, name: label, sign,
     raw: [
-      `so_${round(from)},du_${seconds}`, `c_pad,w_${W},h_${H},b_black`,
+      `so_${round(from)},du_${seconds}`, `c_pad,w_${W},h_${H},b_black`, 'fps_30',
       `du_${END},fl_splice,l_${layer(BLACK)}`, `c_pad,w_${W},h_${H},b_rgb:0A0A0B`, 'fl_layer_apply',
       `l_video:${layer(sign)}`, 'fl_layer_apply,g_north_west,x_0,y_0',
       'vc_h264,ac_aac,q_auto',

@@ -5,15 +5,13 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - name: Tester le serveur ONVM
-        shell: bash {0}
+      - shell: bash {0}
         run: |
-          S=https://onvm-z085.onrender.com
-          for p in /api/calls/relay-status / /api/ota/latest "/api/publications?limit=1" /api/nouchi /uploads/default-profile.png /api/profile-plus/user/1/summary /api/profile-plus/me/likes "/api/publications/videos?limit=1"; do
-            echo "=== $p"
-            rm -f /tmp/out /tmp/h
-            curl -s -m 120 -D /tmp/h -o /tmp/out -w "HTTP %{http_code} en %{time_total}s\n" "$S$p"
-            grep -i "^HTTP\|x-render\|rndr-id" /tmp/h 2>/dev/null
-            head -c 300 /tmp/out 2>/dev/null; echo
-          done
-          echo "=== DNS"; getent hosts onvm-z085.onrender.com
+          S=https://onvm-z085.onrender.com/api/profile-plus/essai-84f03e2e39372b59045a883d
+          for i in $(seq 40); do curl -s -m 60 -o o "$S"; grep -q '"ready"\|"error"' o && break; sleep 8; done; T0=$SECONDS
+          for i in $(seq 60); do curl -s -m 100 -o o "$S"; [ "$(jq -r .ready o)" = true ] && break; grep -q '"error"' o && break; sleep 4; done
+          echo "OUT video en $((SECONDS-T0)) s $(cat o)"; V=$(jq -r .url o)
+          curl -sg -D h -o v.mp4 -w "VIDEO %{http_code} %{size_download}\n" "$V"; grep -i x-cld-error h
+          sudo apt-get install -y -q ffmpeg >/dev/null 2>&1
+          ffprobe -v error -show_entries stream=codec_type,width,height,duration,avg_frame_rate -of csv v.mp4
+          ffmpeg -v error -y -ss 5 -i v.mp4 -vf "fps=2.5,scale=200:-2,tile=9x3" -frames:v 1 -q:v 6 s.jpg; echo "B64S $(base64 -w0 s.jpg)"
