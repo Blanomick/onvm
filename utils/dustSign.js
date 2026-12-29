@@ -237,8 +237,8 @@ function makeMove(from, to, k, W, seed) {
       side: bend * (0.75 + depth * 0.5) + gauss() * wide,
       along: gauss() * 0.13 * len,
       pace: 0.82 + rand() * 0.4, wave: rand() * 0.9, sway: (10 + depth * 20) * k,
-      size: Math.max(0.8, (0.9 + depth * depth * 1.0) * k), tint: rand() < 0.22 ? 4 : 0,
-      glow: 0.5 + rand() * 0.5, p: rand() * 6.28,
+      size: Math.max(1, (1.55 + depth * depth * 1.5) * k), tint: rand() < 0.22 ? 4 : 0,
+      glow: 0.72 + rand() * 0.28, p: rand() * 6.28,
     };
   });
   const FADE = 0.3;
@@ -261,7 +261,7 @@ function makeMove(from, to, k, W, seed) {
       const y = g.y0 + (g.y1 - g.y0) * m + ny * side + (dy / len) * along;
       const edge = Math.min(1, raw / 0.2, (1 - raw) / 0.2); // apparaît et se pose en douceur
       const alpha = g.glow * edge * (0.85 + 0.15 * Math.sin(t * 3 + g.p));
-      dot(cv, x + 0.8, y + 0.8, 3, alpha * 0.28, g.size);
+      dot(cv, x + 0.8, y + 0.8, 3, alpha * 0.4, g.size);
       dot(cv, x, y, g.tint, alpha, g.size);
     }
   };

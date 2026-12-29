@@ -5,7 +5,7 @@ const { END } = require('./dustSign');
 
 const BLACK = 'onvm_brand/noir';
 const MAX_SECONDS = 87; // + 3 s de fin = 90 s, la limite d'un statut WhatsApp
-const VERSION = 'p3'; // à changer si le dessin de la signature change
+const VERSION = 'p4'; // à changer si le dessin de la signature change
 
 const layer = (id) => id.replace(/\//g, ':');
 const even = (n) => Math.max(2, Math.round(n / 2) * 2);
