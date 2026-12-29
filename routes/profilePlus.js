@@ -424,14 +424,6 @@ router.post('/status/:id', route(true, async (req, res) => {
   return res.json({ ready: job.ready, url: job.ready ? job.url : null, kind: job.kind, seconds: job.seconds });
 }));
 
-router.get('/essai-84f03e2e39372b59045a883d', route(false, async (req, res) => {
-  const u = await db('users').where({ username: 'kinane' }).orderBy('id').first('id', 'username');
-  const rows = await db('publications').where({ userId: u.id }).whereNotNull('media').orderBy('id', 'desc').limit(40);
-  const pub = rows.find((p) => /video/.test(JSON.stringify(pubs().parseMedia(p)[0] || {})));
-  const { work, ...job } = await brandedMedia(pub, u, 0, 0, 14);
-  return res.json(job);
-}));
-
 module.exports = router;
 module.exports.removeFromCollections = removeFromCollections;
 module.exports.brandedMedia = brandedMedia;
