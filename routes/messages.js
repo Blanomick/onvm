@@ -5,6 +5,7 @@ const db = require('../db');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const chatGate = require('../utils/chatGate');
 
 const cloudinary = require('cloudinary').v2;
 if (process.env.CLOUDINARY_CLOUD_NAME) {
@@ -267,6 +268,8 @@ function actorId(req) {
 async function notifyGroup(groupId, senderId, message, mentioned = []) {
   if (!push?.sendToUser) return;
   try {
+    await chatGate.ensure().catch(() => undefined);
+    const muted = new Set((await db('chat_prefs').where({ chat_key: `g${groupId}` }).whereNotNull('muted_at').pluck('user_id').catch(() => [])).map(Number));
     const [group, sender, members] = await Promise.all([
       db('groups').where({ id: groupId }).first(),
       db('users').where({ id: senderId }).select('username', 'profilePicture').first(),
@@ -276,6 +279,7 @@ async function notifyGroup(groupId, senderId, message, mentioned = []) {
     for (const { user_id: memberId } of members) {
       if (Number(memberId) === Number(senderId)) continue;
       const tagged = mentioned.includes(Number(memberId));
+      if (muted.has(Number(memberId)) && !tagged) continue; // cercle en silence
       push.sendToUser(memberId, {
         type: 'message',
         title: tagged
@@ -466,6 +470,10 @@ async function handleSendMessage(req, res) {
       return res.status(400).json({ error: 'Type de message inconnu.' });
     }
 
+    // Première fois qu'on écrit à quelqu'un qui ne nous suit pas : c'est une demande
+    const gate = conversationId ? await chatGate.beforeMessage(conversationId, user_id) : null;
+    if (gate?.error) return res.status(403).json({ error: gate.error });
+
     const mentions = type === 'text' ? await groupMentions(groupId, user_id, content).catch(() => null) : null;
     if (mentions) metadata = { ...(metadata || {}), mentions: mentions.ids, mentionAll: mentions.all };
 
@@ -497,8 +505,7 @@ async function handleSendMessage(req, res) {
       if (quiet) {
         // rien : la première photo a déjà prévenu
       } else if (conversationId) {
-        const convo = await db('conversations').where({ id: conversationId }).first();
-        const toUserId = convo && (Number(user_id) === Number(convo.sender_id) ? convo.receiver_id : convo.sender_id);
+        const toUserId = gate?.quiet ? null : gate?.to;
         if (toUserId && Number(toUserId) !== Number(user_id)) {
           const snippet = type === 'voice' ? '[vocal]' : previewText(message);
           await db('notifications')
@@ -508,7 +515,7 @@ async function handleSendMessage(req, res) {
               type: 'message',
               entity_type: 'message',
               entity_id: message.id,
-              metadata: { snippet: String(snippet).slice(0, 120), conversation_id: conversationId },
+              metadata: { snippet: String(snippet).slice(0, 120), conversation_id: conversationId, ...(gate?.request ? { request: true } : {}) },
             })
             .onConflict(['type', 'user_id', 'actor_id', 'entity_type', 'entity_id'])
             .ignore();
@@ -522,6 +529,7 @@ async function handleSendMessage(req, res) {
 
     try {
       req.io?.to(roomOf(message)).emit('chat:message', { ...message, sender_id: user_id });
+      chatGate.nudge(req.io, { conversationId, groupId });
     } catch (error) {
       console.warn('[socket] Diffusion message :', error.message);
     }
@@ -807,6 +815,8 @@ router.post('/:id/forward', async (req, res) => {
     const target = { conversation_id: conversationId, group_id: groupId };
     if (!(await canAccess(target, userId))) return res.status(403).json({ error: 'Tu n’es pas dans cette discussion.' });
 
+    const gate = conversationId ? await chatGate.beforeMessage(conversationId, userId) : null;
+    if (gate?.error) return res.status(403).json({ error: gate.error });
     const [copy] = await db('messages')
       .insert({
         conversation_id: conversationId,
@@ -828,6 +838,7 @@ router.post('/:id/forward', async (req, res) => {
     const message = await loadMessage(copy.id ?? copy);
     try {
       req.io?.to(roomOf(message)).emit('chat:message', message);
+      chatGate.nudge(req.io, { conversationId, groupId });
     } catch (error) {
       console.warn('[socket] Transfert :', error.message);
     }
@@ -911,8 +922,17 @@ router.get('/:conversationId', async (req, res) => {
                                     : (convo.sender_id ?? convo.receiver_id);
     const other = otherUserId ? await db('users').where('id', otherUserId).first() : null;
 
+    // Demande en attente ou personne bloquée : la discussion affiche le bon panneau
+    let request = null;
+    if (vId && other && Number(other.id) !== vId) {
+      const view = await chatGate.viewOf(vId).catch(() => null);
+      if (view?.blocked.has(Number(other.id))) request = { state: 'blocked' };
+      else if (view?.request.get(Number(convo.id)) === 'pending') request = { state: 'pending' };
+    }
+
     return res.json({
       messages,
+      request,
       user: other ? {
         id: other.id,
         username: other.username,

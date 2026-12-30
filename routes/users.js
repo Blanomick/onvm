@@ -254,6 +254,12 @@ router.post('/follow', async (req, res) => {
 
     // 👉 Insertion dans la table follows
     await db('follows').insert({ followerId, followingId });
+    // Je suis cette personne : sa demande de message en attente est acceptée
+    try {
+      const gate = require('../utils/chatGate');
+      const wait = await db('chat_requests').where({ to_user: followerId, from_user: followingId, status: 'pending' }).pluck('conversation_id');
+      for (const id of wait) await gate.accept(id, Number(followerId));
+    } catch { /* table pas encore prête */ }
 
     // Notification (non bloquante : l'abonnement est déjà enregistré)
     try {

@@ -76,39 +76,47 @@ function ensureReads() {
 // Compte les non lus de chaque discussion (les discussions jamais suivies
 // commencent à zéro, pour ne pas afficher tout l'historique comme « nouveau »)
 const { visibleTo } = require('./groupAdmin');
+const gate = require('../utils/chatGate');
 async function unreadCounts(userId, chats) {
   await ensureReads();
-  const reads = await db('chat_reads').where({ user_id: userId }).select('chat_key', 'read_at');
-  const readAt = new Map(reads.map((r) => [r.chat_key, r.read_at]));
-  const fresh = [];
-  const counts = {};
-  await Promise.all(
-    chats.map(async ({ key, column, id }) => {
-      if (!readAt.has(key)) {
-        fresh.push({ user_id: userId, chat_key: key });
-        counts[key] = 0;
-        return;
-      }
-      const row = await visibleTo(db('messages'), userId)
-        .where(column, id)
-        .whereNot('user_id', userId)
-        .whereNull('deleted_at')
-        .where('created_at', '>', readAt.get(key))
-        .count({ n: '*' })
-        .first();
-      counts[key] = Math.min(Number(row?.n) || 0, 99);
-    })
-  );
+  const known = new Set(await db('chat_reads').where({ user_id: userId }).pluck('chat_key'));
+  const fresh = chats.filter((c) => !known.has(c.key));
   if (fresh.length) {
-    await db('chat_reads').insert(fresh).onConflict(['user_id', 'chat_key']).ignore().catch(() => undefined);
+    // Discussion toute neuve où je n'ai rien écrit : son premier message compte comme non lu
+    const ids = fresh.filter((c) => c.column === 'conversation_id').map((c) => c.id);
+    const brandNew = ids.length
+      ? await db('conversations').whereIn('id', ids).where('created_at', '>', db.raw("NOW() - INTERVAL '7 days'"))
+          .whereNotExists(function () { this.select(db.raw('1')).from('messages').whereRaw('messages.conversation_id = conversations.id').where('messages.user_id', userId); })
+          .select('id', 'created_at').catch(() => [])
+      : [];
+    const since = new Map(brandNew.map((c) => [`c${c.id}`, new Date(new Date(c.created_at).getTime() - 1000)]));
+    await db('chat_reads')
+      .insert(fresh.map((c) => ({ user_id: userId, chat_key: c.key, read_at: since.get(c.key) || new Date() })))
+      .onConflict(['user_id', 'chat_key']).ignore().catch(() => undefined);
   }
+  const counts = {};
+  chats.forEach((c) => { counts[c.key] = 0; });
+  // Une seule requête par type de discussion
+  await Promise.all([['conversation_id', 'c'], ['group_id', 'g']].map(async ([column, letter]) => {
+    const ids = chats.filter((c) => c.column === column).map((c) => c.id);
+    if (!ids.length) return;
+    const rows = await visibleTo(db('messages'), userId)
+      .whereIn(`messages.${column}`, ids)
+      .whereNot('messages.user_id', userId)
+      .whereNull('messages.deleted_at')
+      .whereRaw(`messages.created_at > (SELECT r.read_at FROM chat_reads r WHERE r.user_id = ? AND r.chat_key = ? || messages.${column}::text)`, [userId, letter])
+      .groupBy(`messages.${column}`)
+      .select(`messages.${column} as id`)
+      .count({ n: '*' });
+    rows.forEach((r) => { counts[`${letter}${r.id}`] = Math.min(Number(r.n) || 0, 99); });
+  }));
   return counts;
 }
 
 async function userChats(userId) {
   const privates = await db('conversations')
     .where((q) => q.where('sender_id', userId).orWhere('receiver_id', userId))
-    .select('id');
+    .select('id', 'sender_id', 'receiver_id');
   const groups = await db('groups as g')
     .where((q) =>
       q.where('g.created_by', userId).orWhereExists(function () {
@@ -117,7 +125,7 @@ async function userChats(userId) {
     )
     .select('g.id');
   return [
-    ...privates.map((c) => ({ key: `c${c.id}`, column: 'conversation_id', id: c.id, group: false })),
+    ...privates.map((c) => ({ key: `c${c.id}`, column: 'conversation_id', id: c.id, group: false, other: gate.otherOf(c, userId) })),
     ...groups.map((g) => ({ key: `g${g.id}`, column: 'group_id', id: g.id, group: true })),
   ];
 }
@@ -134,6 +142,8 @@ router.get('/seen/:key', async (req, res) => {
       .where('chat_reads.chat_key', key)
       .whereNot('chat_reads.user_id', userId)
       .select('chat_reads.user_id', 'chat_reads.read_at', 'users.username', 'users.profilePicture');
+    // Demande pas encore acceptée : on ne dit pas que la personne a lu
+    if (key[0] === 'c' && rows.length && (await gate.hidesReading(Number(key.slice(1)), rows[0].user_id))) return res.json([]);
     res.json(rows);
   } catch (err) {
     console.error('[ERREUR] Lu par :', err.message);
@@ -146,7 +156,12 @@ router.get('/unread/:userId', async (req, res) => {
   const userId = Number(req.params.userId);
   if (!userId) return res.status(400).json({ error: 'ID utilisateur invalide.' });
   try {
-    const chats = await userChats(userId);
+    const view = await gate.viewOf(userId);
+    // Demandes, personnes bloquées, discussions en silence ou archivées : pas dans la pastille
+    const chats = (await userChats(userId)).filter((c) => {
+      const p = view.prefs.get(c.key);
+      return !p?.muted_at && !p?.archived_at && (c.group || (!view.request.has(c.id) && !view.blocked.has(c.other)));
+    });
     const counts = await unreadCounts(userId, chats);
     let privateCount = 0;
     let groupCount = 0;
@@ -154,7 +169,8 @@ router.get('/unread/:userId', async (req, res) => {
       if (c.group) groupCount += counts[c.key] || 0;
       else privateCount += counts[c.key] || 0;
     });
-    res.json({ unreadCount: privateCount + groupCount, privateCount, groupCount });
+    const requestCount = [...view.request.values()].filter((v) => v === 'pending').length;
+    res.json({ unreadCount: privateCount + groupCount, privateCount, groupCount, requestCount });
   } catch (err) {
     console.error('[ERREUR] Non lus :', err.message);
     res.status(500).json({ error: 'Erreur serveur.' });
@@ -179,6 +195,151 @@ router.post('/read', async (req, res) => {
   }
 });
 
+function messagePreview(message) {
+  if (!message) return null;
+
+  if (message.deleted_at) {
+    return 'Message supprimé';
+  }
+
+  if (message.type === 'voice' || message.voice_url) {
+    return '🎤 Message vocal';
+  }
+
+  if (message.type === 'call') {
+    return message.content || 'Appel';
+  }
+
+  if (message.type === 'poll') {
+    return `📊 ${message.content || 'Sondage'}`;
+  }
+
+  if (message.type === 'location') {
+    return '📍 Position partagée';
+  }
+
+  if (message.content) {
+    return message.content;
+  }
+
+  if (message.media) {
+    return { image: '📷 Photo', video: '🎬 Vidéo', audio: '🎵 Audio' }[message.media_type] ||
+      (message.file_name ? `📎 ${message.file_name}` : '📷 Média');
+  }
+
+  return null;
+}
+
+/* ---------- Demandes de message ---------- */
+function tokenUser(req) {
+  try {
+    const raw = (req.header('Authorization') || '').replace(/^Bearer\s+/i, '');
+    return Number(require('jsonwebtoken').verify(raw, process.env.JWT_SECRET)?.id) || null;
+  } catch {
+    return null;
+  }
+}
+
+async function requestCards(userId, onlyId = null) {
+  const rows = await db('chat_requests as q')
+    .join('users as u', 'u.id', 'q.from_user')
+    .where({ 'q.to_user': userId, 'q.status': 'pending' })
+    .whereNotIn('q.from_user', db('chat_blocks').where({ user_id: userId }).select('blocked_id'))
+    .modify((q) => { if (onlyId) q.where('q.conversation_id', onlyId); })
+    .orderBy('q.created_at', 'desc').limit(100)
+    .select('q.conversation_id as id', 'q.created_at', 'u.id as user_id', 'u.username', 'u.profilePicture', db.raw('to_jsonb(u) ->> \'commune\' as commune'));
+  if (!rows.length) return [];
+  const people = rows.map((r) => r.user_id);
+  const [last, mutual, posts] = await Promise.all([
+    db('messages').distinctOn('conversation_id').whereIn('conversation_id', rows.map((r) => r.id)).whereNull('deleted_at')
+      .orderBy([{ column: 'conversation_id' }, { column: 'created_at', order: 'desc' }, { column: 'id', order: 'desc' }]),
+    // les gens que je suis et qui suivent cette personne
+    db('follows as a').join('follows as b', 'b.followerId', 'a.followingId').join('users', 'users.id', 'b.followerId')
+      .where('a.followerId', userId).whereIn('b.followingId', people)
+      .select('b.followingId as person', 'users.username').limit(2000),
+    db('publications').whereIn('userId', people).groupBy('userId').select('userId').count({ n: '*' }).catch(() => []),
+  ]);
+  const lastBy = new Map(last.map((m) => [m.conversation_id, m]));
+  const postBy = new Map(posts.map((p) => [Number(p.userId), Number(p.n)]));
+  return rows.map((r) => {
+    const friends = mutual.filter((m) => Number(m.person) === Number(r.user_id)).map((m) => m.username);
+    return {
+      ...r,
+      message: messagePreview(lastBy.get(r.id)),
+      message_at: lastBy.get(r.id)?.created_at || r.created_at,
+      mutual: friends.length,
+      mutual_names: friends.slice(0, 3),
+      posts: postBy.get(Number(r.user_id)) || 0,
+    };
+  });
+}
+
+router.get('/requests', async (req, res) => {
+  const me = tokenUser(req);
+  if (!me) return res.status(401).json({ error: 'Reconnecte-toi.' });
+  try {
+    await gate.ensure();
+    res.json(await requestCards(me, Number(req.query.id) || null));
+  } catch (err) {
+    console.error('[ERREUR] Demandes :', err.message);
+    res.status(500).json({ error: 'Erreur serveur.' });
+  }
+});
+
+// accept | refuse | block | unblock
+router.post('/:id/answer', async (req, res) => {
+  const me = tokenUser(req);
+  const id = Number(req.params.id);
+  const action = String(req.body?.action || '');
+  if (!me) return res.status(401).json({ error: 'Reconnecte-toi.' });
+  if (!id || !['accept', 'refuse', 'block', 'unblock'].includes(action)) return res.status(400).json({ error: 'Action inconnue.' });
+  try {
+    await gate.ensure();
+    const convo = await db('conversations').where({ id }).first();
+    if (!convo || ![Number(convo.sender_id), Number(convo.receiver_id)].includes(me)) return res.status(404).json({ error: 'Discussion introuvable.' });
+    const other = gate.otherOf(convo, me);
+    if (action === 'accept') await gate.accept(id, me);
+    if (action === 'refuse') {
+      await db('chat_requests').where({ conversation_id: id, to_user: me, status: 'pending' }).update({ status: 'refused', decided_at: db.fn.now() });
+    }
+    if (action === 'block') {
+      await db('chat_blocks').insert({ user_id: me, blocked_id: other }).onConflict(['user_id', 'blocked_id']).ignore();
+      await db('chat_requests').where({ conversation_id: id, to_user: me, status: 'pending' }).update({ status: 'refused', decided_at: db.fn.now() });
+    }
+    if (action === 'unblock') await db('chat_blocks').where({ user_id: me, blocked_id: other }).del();
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[ERREUR] Réponse à une demande :', err.message);
+    res.status(500).json({ error: 'Action impossible.' });
+  }
+});
+
+/* ---------- Épingler, couper le son, archiver ---------- */
+router.put('/prefs/:key', async (req, res) => {
+  const me = tokenUser(req);
+  const key = String(req.params.key || '');
+  if (!me) return res.status(401).json({ error: 'Reconnecte-toi.' });
+  if (!/^[cg]\d+$/.test(key)) return res.status(400).json({ error: 'Discussion inconnue.' });
+  const patch = {};
+  ['pinned', 'muted', 'archived'].forEach((name) => {
+    if (typeof req.body?.[name] === 'boolean') patch[`${name}_at`] = req.body[name] ? new Date() : null;
+  });
+  if (!Object.keys(patch).length) return res.status(400).json({ error: 'Rien à changer.' });
+  if (patch.archived_at) patch.pinned_at = null;
+  try {
+    await gate.ensure();
+    if (patch.pinned_at) {
+      const n = await db('chat_prefs').where({ user_id: me }).whereNotNull('pinned_at').whereNot('chat_key', key).count({ n: '*' }).first();
+      if (Number(n?.n) >= 5) return res.status(409).json({ error: 'Déjà 5 discussions épinglées : enlève-en une d’abord.' });
+    }
+    await db('chat_prefs').insert({ user_id: me, chat_key: key, ...patch }).onConflict(['user_id', 'chat_key']).merge(patch);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[ERREUR] Réglage discussion :', err.message);
+    res.status(500).json({ error: 'Action impossible.' });
+  }
+});
+
 // Récupérer les discussions privées ET les groupes de l’utilisateur.
 router.get('/:userId', async (req, res) => {
   const userId = Number(req.params.userId);
@@ -189,135 +350,86 @@ router.get('/:userId', async (req, res) => {
     });
   }
 
-  function messagePreview(message) {
-    if (!message) return null;
-
-    if (message.deleted_at) {
-      return 'Message supprimé';
-    }
-
-    if (message.type === 'voice' || message.voice_url) {
-      return '🎤 Message vocal';
-    }
-
-    if (message.type === 'call') {
-      return message.content || 'Appel';
-    }
-
-    if (message.type === 'poll') {
-      return `📊 ${message.content || 'Sondage'}`;
-    }
-
-    if (message.type === 'location') {
-      return '📍 Position partagée';
-    }
-
-    if (message.content) {
-      return message.content;
-    }
-
-    if (message.media) {
-      return { image: '📷 Photo', video: '🎬 Vidéo', audio: '🎵 Audio' }[message.media_type] ||
-        (message.file_name ? `📎 ${message.file_name}` : '📷 Média');
-    }
-
-    return null;
-  }
-
-  // Dernier message : envoyé par moi ? déjà lu ? appel manqué ?
-  await ensureReads().catch(() => undefined);
-  async function lastInfo(message, key) {
-    if (!message) return {};
-    const mine = Number(message.user_id) === userId;
-    let read = false;
-    if (mine) {
-      const row = await db('chat_reads')
-        .where({ chat_key: key })
-        .whereNot('user_id', userId)
-        .where('read_at', '>=', message.created_at)
-        .first()
-        .catch(() => null);
-      read = Boolean(row);
-    }
-    let call = null;
-    if (message.type === 'call') {
-      let meta = message.metadata;
-      if (typeof meta === 'string') {
-        try {
-          meta = JSON.parse(meta);
-        } catch {
-          meta = null;
-        }
-      }
-      call = { status: meta?.status || 'missed', type: meta?.callType || 'audio' };
-    }
-    return { last_from_me: mine, last_read: read, last_call: call };
-  }
-
   try {
-    // 1. Discussions privées.
-    const rawConversations = await db('conversations')
-      .where(function () {
-        this.where('sender_id', userId)
-          .orWhere('receiver_id', userId);
-      })
-      .orderBy('created_at', 'desc');
+    await ensureReads().catch(() => undefined);
+    const view = await gate.viewOf(userId);
+    const [rawConversations, groups] = await Promise.all([
+      db('conversations').where((q) => q.where('sender_id', userId).orWhere('receiver_id', userId)),
+      // Groupes dont je suis membre, et ceux que j'ai créés
+      db('groups as g').where((q) => q.where('g.created_by', userId).orWhereExists(function () {
+        this.select(db.raw('1')).from('group_members as gm').whereRaw('gm.group_id = g.id').andWhere('gm.user_id', userId);
+      })).select('g.*'),
+    ]);
+    const convIds = rawConversations.map((c) => c.id);
+    const groupIds = groups.map((g) => g.id);
+    const people = [...new Set(rawConversations.map((c) => gate.otherOf(c, userId)).filter(Boolean))];
+    const newest = (column) => [{ column }, { column: 'created_at', order: 'desc' }, { column: 'id', order: 'desc' }];
+    const [users, lastPrivate, lastGroup, reads, stories] = await Promise.all([
+      people.length ? db('users').whereIn('id', people).select('id', 'username', 'profilePicture', db.raw("to_jsonb(users) ->> 'last_seen_at' as last_seen_at")) : [],
+      convIds.length ? db('messages').distinctOn('conversation_id').whereIn('conversation_id', convIds).orderBy(newest('conversation_id')) : [],
+      groupIds.length ? visibleTo(db('messages'), userId).distinctOn('group_id').whereIn('group_id', groupIds).orderBy(newest('group_id')) : [],
+      db('chat_reads').whereIn('chat_key', [...convIds.map((id) => `c${id}`), ...groupIds.map((id) => `g${id}`)]).whereNot('user_id', userId)
+        .groupBy('chat_key').select('chat_key').max({ at: 'read_at' }).catch(() => []),
+      people.length
+        ? db('stories').whereIn('userId', people).where('created_at', '>', db.raw("NOW() - INTERVAL '24 hours'"))
+            .whereRaw("COALESCE(to_jsonb(stories) ->> 'audience', 'followers') = 'followers'").distinct('userId').pluck('userId').catch(() => [])
+        : [],
+    ]);
+    const userBy = new Map(users.map((u) => [Number(u.id), u]));
+    const lastBy = new Map([...lastPrivate.map((m) => [`c${m.conversation_id}`, m]), ...lastGroup.map((m) => [`g${m.group_id}`, m])]);
+    const readBy = new Map(reads.map((r) => [r.chat_key, new Date(r.at).getTime()]));
+    const withStory = new Set(stories.map(Number));
+    // demandes que J'AI envoyées et qui attendent : ne pas afficher « lu »
+    const waiting = new Set((await db('chat_requests').where({ from_user: userId }).whereNot('status', 'accepted').pluck('conversation_id')).map(Number));
+
+    const common = (key) => {
+      const message = lastBy.get(key);
+      const pref = view.prefs.get(key);
+      const out = {
+        last_message: messagePreview(message),
+        pinned: Boolean(pref?.pinned_at),
+        pinned_at: pref?.pinned_at || null,
+        muted: Boolean(pref?.muted_at),
+        archived: Boolean(pref?.archived_at),
+      };
+      if (!message) return out;
+      let meta = message.metadata;
+      if (typeof meta === 'string') { try { meta = JSON.parse(meta); } catch { meta = null; } }
+      out.last_from_me = Number(message.user_id) === userId;
+      out.last_read = out.last_from_me && !(key[0] === 'c' && waiting.has(Number(key.slice(1))))
+        && (readBy.get(key) || 0) >= new Date(message.created_at).getTime();
+      out.last_call = message.type === 'call' ? { status: meta?.status || 'missed', type: meta?.callType || 'audio' } : null;
+      // réaction ou réponse à une story : la phrase dépend de qui l'a envoyée
+      out.last_story = meta?.kind === 'story' && !message.deleted_at
+        ? { action: meta.action, emoji: meta.emoji || null, count: Array.isArray(meta.points) ? meta.points.length : 1 } : null;
+      return out;
+    };
 
     const conversations = [];
-
     for (const conversation of rawConversations) {
-      const otherUserId =
-        Number(conversation.sender_id) === userId
-          ? conversation.receiver_id
-          : conversation.sender_id;
-
-      const otherUser = await db('users')
-        .where({ id: otherUserId })
-        .select('id', 'username', 'profilePicture')
-        .first();
-
-      const lastMessage = await db('messages')
-        .where('conversation_id', conversation.id)
-        .orderBy('created_at', 'desc')
-        .orderBy('id', 'desc')
-        .first();
-
+      const id = Number(conversation.id);
+      const other = gate.otherOf(conversation, userId);
+      const state = view.request.get(id);
+      const last = lastBy.get(`c${id}`);
+      if (state === 'refused' || view.blocked.has(other)) continue;
+      // quelqu'un a ouvert la discussion sans rien écrire : rien à montrer
+      if (!last && Number(conversation.sender_id) !== userId) continue;
+      const user = userBy.get(other);
+      const seen = user?.last_seen_at ? new Date(user.last_seen_at).getTime() : 0;
       conversations.push({
-        id: conversation.id,
+        id,
         is_group: false,
-        is_request: Boolean(conversation.is_request),
-        user_id: otherUser?.id || null,
-        username: otherUser?.username || 'Compte indisponible',
-        profilePicture: otherUser?.profilePicture || null,
-        last_message: messagePreview(lastMessage),
-        last_message_time:
-          lastMessage?.created_at || conversation.created_at || null,
-        ...(await lastInfo(lastMessage, `c${conversation.id}`)),
+        is_request: state === 'pending',
+        user_id: user?.id || null,
+        username: user?.username || 'Compte indisponible',
+        profilePicture: user?.profilePicture || null,
+        online: Date.now() - seen < 60 * 1000,
+        has_story: withStory.has(other),
+        last_message_time: last?.created_at || conversation.created_at || null,
+        ...common(`c${id}`),
       });
     }
-
-    // 2. Groupes dont l’utilisateur est membre.
-    // Inclut également ses groupes créés, pour retrouver un groupe
-    // dont l’insertion du créateur dans group_members aurait échoué.
-    const groups = await db('groups as g')
-      .where(function () {
-        this.where('g.created_by', userId)
-          .orWhereExists(function () {
-            this.select(db.raw('1'))
-              .from('group_members as gm')
-              .whereRaw('gm.group_id = g.id')
-              .andWhere('gm.user_id', userId);
-          });
-      })
-      .select('g.*');
-
     for (const group of groups) {
-      const lastMessage = await visibleTo(db('messages'), userId)
-        .where('group_id', group.id)
-        .orderBy('created_at', 'desc')
-        .orderBy('id', 'desc')
-        .first();
-
       conversations.push({
         id: group.id,
         is_group: true,
@@ -326,10 +438,8 @@ router.get('/:userId', async (req, res) => {
         groupPicture: group.profile_photo || null,
         description: group.description || '',
         created_by: group.created_by,
-        last_message: messagePreview(lastMessage),
-        last_message_time:
-          lastMessage?.created_at || group.created_at || null,
-        ...(await lastInfo(lastMessage, `g${group.id}`)),
+        last_message_time: lastBy.get(`g${group.id}`)?.created_at || group.created_at || null,
+        ...common(`g${group.id}`),
       });
     }
 

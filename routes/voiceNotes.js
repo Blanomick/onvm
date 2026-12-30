@@ -35,6 +35,7 @@ const upload = multer({
 let push = null;
 try { push = require("../push"); } catch { push = null; }
 
+const chatGate = require("../utils/chatGate");
 async function notifyGroupVoice(groupId, senderId) {
   if (!push?.sendToUser || !db) return;
   try {
@@ -43,8 +44,9 @@ async function notifyGroupVoice(groupId, senderId) {
       db("users").where({ id: senderId }).select("username").first(),
       db("group_members").where({ group_id: groupId }).select("user_id"),
     ]);
+    const muted = new Set((await db("chat_prefs").where({ chat_key: `g${groupId}` }).whereNotNull("muted_at").pluck("user_id").catch(() => [])).map(Number));
     for (const { user_id: memberId } of members) {
-      if (Number(memberId) === Number(senderId)) continue;
+      if (Number(memberId) === Number(senderId) || muted.has(Number(memberId))) continue;
       push.sendToUser(memberId, {
         type: "message",
         title: group?.name || "Cercle",
@@ -204,6 +206,11 @@ playUrl = cloudName
  } catch {
    storyMeta = null;
  }
+ let gate = null;
+ if (convId) {
+   gate = await chatGate.beforeMessage(convId, Number(userId)).catch(() => null);
+   if (gate?.error) return res.status(403).json({ error: gate.error });
+ }
  try {
    inserted = await db("messages")
      .insert({
@@ -231,7 +238,7 @@ playUrl = cloudName
         if (convo) {
           const toUserId =
             Number(convo.sender_id) === Number(userId) ? convo.receiver_id : convo.sender_id;
-          if (toUserId && Number(toUserId) !== Number(userId)) {
+          if (toUserId && Number(toUserId) !== Number(userId) && !gate?.quiet) {
             await db("notifications")
               .insert({
                 user_id: toUserId,
@@ -239,7 +246,7 @@ playUrl = cloudName
                 type: "message",
                 entity_type: "message",
                 entity_id: inserted[0].id,
-                metadata: { snippet: "[vocal]", conversation_id: Number(convId) },
+                metadata: { snippet: "[vocal]", conversation_id: Number(convId), ...(gate?.request ? { request: true } : {}) },
               })
               .onConflict(["type", "user_id", "actor_id", "entity_type", "entity_id"])
               .ignore();
@@ -268,6 +275,7 @@ playUrl = cloudName
       try {
 
         io?.to(`chat:${groupId ? `group_${groupId}` : convId}`).emit("chat:message", payload);
+        chatGate.nudge(io, { conversationId: convId, groupId });
       } catch (e) {
         console.warn("[socket] emit chat:message:", e.message);
       }

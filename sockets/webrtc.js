@@ -37,6 +37,12 @@ module.exports = function attachWebRTCSockets(io) {
         username: String(username || "").slice(0, 60),
         typing: Boolean(typing),
       });
+      // « écrit… » dans la liste des discussions
+      const m = /^(group_)?(\d+)$/.exec(String(chatId));
+      if (m) {
+        require("../utils/chatGate").nudge(io, m[1] ? { groupId: Number(m[2]) } : { conversationId: Number(m[2]) },
+          "inbox:typing", { username: String(username || "").slice(0, 60), typing: Boolean(typing) }, userId);
+      }
     });
     socket.on("chat:leave", ({ chatId }) => socket.leave(`chat:${chatId}`));
 

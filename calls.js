@@ -259,6 +259,8 @@ module.exports = function installCalls(io, db, push) {
 
         const otherId = members.find((id) => id !== user.id);
         if (!otherId) throw new Error("Destinataire invalide.");
+        const refusal = await require("./utils/chatGate").callRefusal(conversationId, user.id);
+        if (refusal) throw new Error(refusal);
 
         const other = await db("users")
           .select("id", "username", "profilePicture")

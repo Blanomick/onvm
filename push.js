@@ -381,6 +381,9 @@ function describe(row) {
 
   switch (row.type) {
     case 'message':
+      if (meta.request) {
+        return { title: 'Demande de message', body: `${who} veut t’écrire`, url: `/chat/${meta.conversation_id}`, tag: `chat-${meta.conversation_id}` };
+      }
       return {
         title: who,
         body: snippet === '[vocal]' ? '🎤 Message vocal' : snippet === '[media]' ? '📷 Photo ou vidéo' : snippet || 'Nouveau message',

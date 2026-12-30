@@ -143,6 +143,7 @@ module.exports = async function installMessaging(io, db) {
 
   namespace.on("connection", (socket) => {
     const userId = socket.data.userId;
+    socket.join(`user:${userId}`); // liste des discussions en direct
 
     // Une session expirée ne doit pas rester affichée en ligne.
     // setTimeout ne supporte pas plus de ~24,8 jours : au-delà, Node le ramène
@@ -231,6 +232,11 @@ module.exports = async function installMessaging(io, db) {
         const requestedIds = parseMessageIds(data.messageIds || []);
 
         await checkAccess(target, userId);
+
+        // Demande pas encore acceptée : l'autre ne doit pas savoir qu'on a lu
+        if (target.type === "private" && (await require("./utils/chatGate").hidesReading(target.id, userId))) {
+          return ack({ ok: true, messageIds: [] });
+        }
 
         // On ne marque que les messages de cette discussion,
         // envoyés par quelqu’un d’autre.
