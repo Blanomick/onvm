@@ -303,4 +303,34 @@ router.get('/og/:type/:code', async (req, res) => {
 
 module.exports = router;
 module.exports.linkFor = linkFor;
+// Statut WhatsApp depuis une ancienne version de l'appli Android : elle ne sait
+// pas donner un fichier à WhatsApp, alors le navigateur du téléphone le fait.
+// La page n'accepte que nos fichiers déjà signés ONVM.
+router.get('/statut', (req, res) => {
+  const file = String(req.query.f || '');
+  const home = `https://res.cloudinary.com/${process.env.CLOUDINARY_CLOUD_NAME}/`;
+  if (!process.env.CLOUDINARY_CLOUD_NAME || !file.startsWith(home) || !file.includes('onvm_sign') || /["'<>\\\s]/.test(file)) {
+    return res.status(400).type('html').send('<!doctype html><meta charset="utf-8"><p>Lien invalide. Retourne dans ONVM et recommence.</p>');
+  }
+  const video = file.includes('/video/upload/');
+  const nonce = crypto.randomBytes(12).toString('base64');
+  res.set('Content-Security-Policy', `default-src 'none'; img-src https://res.cloudinary.com blob:; media-src https://res.cloudinary.com blob:; connect-src https://res.cloudinary.com; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'`);
+  res.set('Cache-Control', 'no-store');
+  return res.type('html').send(`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Mon statut · ONVM</title>
+<style nonce="${nonce}">*{box-sizing:border-box}body{margin:0;height:100vh;height:100dvh;display:flex;flex-direction:column;align-items:center;gap:14px;padding:18px 20px 24px;background:#0a0a0f;color:#fff;font:16px/1.45 system-ui,-apple-system,sans-serif;text-align:center}h1{margin:0;font-size:20px}main{flex:1;min-height:0;width:100%;display:grid;place-items:center}img,video{max-width:100%;max-height:100%;min-height:0;border-radius:24px;object-fit:contain}main>*{max-height:calc(100vh - 230px)}button{width:100%;max-width:460px;min-height:56px;border:0;border-radius:18px;background:#25d366;color:#06281a;font:700 17px system-ui,sans-serif}button:disabled{opacity:.6}p{margin:0;max-width:420px;color:#b9b8c4;font-size:14.5px}</style></head>
+<body><h1>Mon statut</h1><main>${video ? `<video src="${file}" autoplay muted loop playsinline></video>` : `<img src="${file}" alt="">`}</main>
+<button id="go" disabled>On prépare ${video ? 'ta vidéo' : 'ta photo'}…</button><p id="say">Quelques secondes.</p>
+<script nonce="${nonce}">
+var go=document.getElementById('go'),say=document.getElementById('say'),file=null,name='onvm-statut.${video ? 'mp4' : 'jpg'}',type='${video ? 'video/mp4' : 'image/jpeg'}';
+function load(){go.disabled=true;go.textContent='On prépare…';fetch(${JSON.stringify(file)}).then(function(r){if(!r.ok)throw 0;return r.blob()}).then(function(b){file=new File([b],name,{type:type});go.disabled=false;
+if(navigator.canShare&&navigator.canShare({files:[file]})){go.textContent='Envoyer à WhatsApp';say.textContent='Choisis WhatsApp, puis « Mon statut ».'}
+else{go.textContent='Enregistrer';say.textContent='Ce navigateur ne sait pas ouvrir WhatsApp avec un fichier. Enregistre-le, puis ajoute-le à ton statut. Avec Chrome, l’envoi est direct.'}
+}).catch(function(){file=null;go.disabled=false;go.textContent='Réessayer';say.textContent='Connexion trop faible.'})}
+go.onclick=function(){if(!file)return load();
+if(navigator.canShare&&navigator.canShare({files:[file]})){navigator.share({files:[file]}).then(function(){say.textContent='C’est parti ! Tu peux retourner dans ONVM.'}).catch(function(e){if(e&&e.name!=='AbortError')say.textContent='Partage impossible. Réessaie.'})}
+else{var a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=name;a.click()}};
+load();
+</script></body></html>`);
+});
+
 module.exports.decode = decode;

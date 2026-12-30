@@ -407,7 +407,17 @@ router.get('/share-info/:id', route(true, async (req, res) => {
   const user = await db('users').where({ id: pub.userId }).first('username');
   const media = status && gallery ? [] : shareable(pub).filter((m) => cloudinaryId(m.url))
     .map((m) => ({ url: m.url, mp4Url: m.mp4Url || null, kind: cloudinaryId(m.url).type }));
-  return res.json({ status: !status, gallery: !gallery, media, username: user?.username || 'ONVM' });
+  // Story ONVM : la publication reste dans l'appli, avec le nom de son auteur.
+  // Pas les contenus Premium ni les publications archivées des autres.
+  const mine = Number(pub.userId) === req.me;
+  const hidden = !mine && ((await archivedIds()).includes(Number(pub.id)) || (await require('./premium').isPremium(Number(pub.userId))));
+  const story = hidden ? null : {
+    media: shareable(pub).filter((m) => cloudinaryId(m.url))
+      .map((m) => ({ url: m.mp4Url || m.url, thumb: m.url, kind: cloudinaryId(m.url).type })).slice(0, 10),
+    text: String(pub.content || '').replace(/<[^>]*>/g, ' ').trim().slice(0, 280),
+    mine,
+  };
+  return res.json({ status: !status, gallery: !gallery, media, story, username: user?.username || 'ONVM' });
 }));
 
 // Prépare le fichier signé ONVM. L'appli rappelle cette route jusqu'à « ready ».
