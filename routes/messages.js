@@ -298,11 +298,21 @@ function previewText(m) {
   if (m.type === 'poll') return `📊 Sondage : ${m.content || ''}`;
   if (m.type === 'location') return '📍 Position partagée';
   if (m.content) return m.content;
+  const many = Number(m.metadata?.album?.i) === 0 ? Number(m.metadata.album.n) || 1 : 1;
+  if (many > 1) return `📷 ${many} photos et vidéos`;
   if (m.media_type === 'image') return '📷 Photo';
   if (m.media_type === 'video') return '🎬 Vidéo';
   if (m.media_type === 'audio') return '🎵 Audio';
   if (m.media) return `📎 ${m.file_name || 'Fichier'}`;
   return 'Nouveau message';
+}
+
+// Une photo transférée ne fait plus partie de son album
+function forwardedMetadata(value) {
+  const meta = parseJson(value);
+  if (!meta) return null;
+  const { album, ...rest } = meta;
+  return Object.keys(rest).length ? JSON.stringify(rest) : null;
 }
 
 function storyMetadata(value) {
@@ -427,6 +437,11 @@ async function handleSendMessage(req, res) {
         metadata = { kind: extra.kind };
         media_type = 'image';
       }
+      // Photos envoyées ensemble : { album: { id, i, n } }
+      const album = extra.album;
+      if (!metadata && media && ['image', 'video'].includes(media_type) && /^[\w-]{6,40}$/.test(String(album?.id || ''))) {
+        metadata = { album: { id: String(album.id), i: Math.max(0, Number(album.i) || 0), n: Math.min(30, Math.max(1, Number(album.n) || 1)) } };
+      }
     } else if (type === 'voice') {
       if (!voice_url) return res.status(400).json({ error: 'voice_url requis pour un message vocal.' });
     } else if (type === 'poll') {
@@ -476,8 +491,12 @@ async function handleSendMessage(req, res) {
     const message = await loadMessage(inserted.id ?? inserted);
 
     // Notification : discussion privée (via la table) ou cercle (push direct)
+    // Album : une seule notification, pour la première photo
+    const quiet = Number(metadata?.album?.i) > 0;
     try {
-      if (conversationId) {
+      if (quiet) {
+        // rien : la première photo a déjà prévenu
+      } else if (conversationId) {
         const convo = await db('conversations').where({ id: conversationId }).first();
         const toUserId = convo && (Number(user_id) === Number(convo.sender_id) ? convo.receiver_id : convo.sender_id);
         if (toUserId && Number(toUserId) !== Number(user_id)) {
@@ -801,7 +820,7 @@ router.post('/:id/forward', async (req, res) => {
         media_type: raw.media_type,
         file_name: raw.file_name,
         file_size: raw.file_size,
-        metadata: raw.metadata ? JSON.stringify(parseJson(raw.metadata)) : null,
+        metadata: forwardedMetadata(raw.metadata),
         forwarded: true,
         created_at: new Date(),
       })
